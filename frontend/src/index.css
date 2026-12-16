@@ -1,0 +1,11 @@
+@import "tailwindcss";
+
+/* Subtle non-intrusive scrollbar and selection behavior */
+body {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+}
+
+.exam-no-select {
+  user-select: none;
+  -webkit-user-select: none;
+}

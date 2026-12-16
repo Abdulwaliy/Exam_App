@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+npm-debug.log*
+
+# Build outputs
+dist/
+build/
+
+# Local databases & uploads
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.db
+backend/data/
+backend/uploads/*.pdf
+
+# Environment variables
+.env
+.env.local
+.env.*.local
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
