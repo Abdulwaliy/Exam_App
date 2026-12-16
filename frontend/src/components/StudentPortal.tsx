@@ -543,13 +543,23 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
             <Lock className="w-5 h-5 text-slate-700" />
             <span>Secure Examination Client</span>
           </div>
-          <button
-            type="button"
-            onClick={onSwitchToExaminer}
-            className="text-sm text-slate-600 hover:text-slate-900 underline cursor-pointer"
-          >
-            Examiner Dashboard &rarr;
-          </button>
+          <div className="flex items-center gap-4">
+            <button
+              type="button"
+              onClick={onSwitchToExaminer}
+              className="text-sm text-slate-600 hover:text-slate-900 underline cursor-pointer"
+            >
+              Examiner Dashboard &rarr;
+            </button>
+            <a
+              href="/seb-quit"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-medium rounded-sm"
+              title="Close Safe Exam Browser before starting an exam"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              Exit SEB
+            </a>
+          </div>
         </div>
 
         <div className="max-w-md w-full mx-auto bg-white border border-slate-300 rounded-md shadow-xs p-7">
@@ -672,9 +682,35 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
               </>
             )}
           </p>
-          <div className="p-3 bg-slate-50 border border-slate-200 text-xs text-slate-700 rounded-sm">
-            Keep this window open — your previous digital answers are preserved and will load
-            automatically as soon as the examiner approves your return to the PC.
+          <div className="p-3 bg-slate-50 border border-slate-200 text-xs text-slate-700 rounded-sm mb-5">
+            Keep this window open if waiting for the examiner — your previous digital answers are
+            preserved and will load automatically as soon as the examiner approves your return to the
+            PC. Or exit Safe Exam Browser below if continuing on paper.
+          </div>
+
+          <div className="flex flex-wrap items-center justify-center gap-3">
+            <button
+              type="button"
+              onClick={() => {
+                socketRef.current?.emit('student:cancel_return_to_pc');
+                setAttemptId(null);
+                setSessionToken(null);
+                setExam(null);
+                setAttempt(null);
+                setReentryPending(false);
+              }}
+              className="px-4 py-2 border border-slate-300 hover:bg-slate-100 text-slate-800 text-xs font-medium rounded-sm cursor-pointer"
+            >
+              &larr; Cancel &amp; Back to Sign-In
+            </button>
+            <a
+              href="/seb-quit"
+              onClick={() => socketRef.current?.emit('student:cancel_return_to_pc')}
+              className="inline-flex items-center gap-2 px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-sm"
+            >
+              <LogOut className="w-4 h-4" />
+              Exit Safe Exam Browser
+            </a>
           </div>
         </div>
       </div>
@@ -705,9 +741,17 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
             <div className="text-4xl font-mono font-bold">{formatCountdown(secondsUntilStart)}</div>
           </div>
 
-          <div className="text-xs text-slate-500">
+          <div className="text-xs text-slate-500 mb-4">
             Connection: {isOnline ? 'Connected to Exam Server' : 'Reconnecting...'}
           </div>
+
+          <a
+            href="/seb-quit"
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 border border-slate-300 hover:bg-slate-100 text-slate-700 text-xs font-medium rounded-sm"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            Exit Safe Exam Browser (Before Exam Starts)
+          </a>
         </div>
       </div>
     );
@@ -796,9 +840,18 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
 
           <div className="mb-4 p-3 bg-amber-50 border border-amber-300 rounded-sm flex flex-wrap items-center justify-between gap-2">
             {attempt.paper_return_requested ? (
-              <span className="text-xs font-semibold text-amber-900">
-                Return-to-PC request sent — awaiting examiner decision on dashboard...
-              </span>
+              <>
+                <span className="text-xs font-semibold text-amber-900">
+                  Return-to-PC request sent — awaiting examiner decision...
+                </span>
+                <button
+                  type="button"
+                  onClick={() => socketRef.current?.emit('student:cancel_return_to_pc')}
+                  className="px-2.5 py-1 border border-amber-500 bg-white hover:bg-amber-100 text-amber-950 text-xs font-medium rounded-sm cursor-pointer"
+                >
+                  Cancel Request
+                </button>
+              </>
             ) : (
               <>
                 <span className="text-xs text-amber-950">
@@ -840,8 +893,10 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
             </button>
             <a
               href="/seb-quit"
-              className="inline-flex items-center gap-2 px-4 py-2 bg-slate-900 text-white text-sm font-medium rounded-sm"
+              onClick={() => socketRef.current?.emit('student:cancel_return_to_pc')}
+              className="inline-flex items-center gap-2 px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium rounded-sm"
             >
+              <LogOut className="w-4 h-4" />
               Exit Safe Exam Browser
             </a>
           </div>

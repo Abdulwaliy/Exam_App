@@ -4,6 +4,7 @@ export interface SebConfigOptions {
   startUrl: string;
   quitUrl: string;
   examTitle: string;
+  quitPassword?: string;
 }
 
 /**
@@ -23,13 +24,20 @@ export function generateSebConfigXml(opts: SebConfigOptions): {
   xml: string;
   configKeyHash: string;
 } {
+  const hashedQuitPassword = crypto
+    .createHash('sha256')
+    .update(opts.quitPassword || 'examiner2027', 'utf8')
+    .digest('hex');
+
   const settings: Record<string, boolean | number | string> = {
     allowDeveloperTools: false,
     allowDictation: false,
     allowDisplayMirroring: false,
     allowLookup: false,
     allowPreferencesWindow: false,
-    allowQuit: false,
+    // Allow quitting ONLY via secret Examiner Quit Password (Ctrl+Q / Cmd+Q) or /seb-quit Quit URL.
+    // Students cannot close SEB without the password, while the examiner can always unlock a stuck PC.
+    allowQuit: true,
     allowScreenSharing: false,
     allowSiri: false,
     allowSpellCheck: false,
@@ -69,6 +77,7 @@ export function generateSebConfigXml(opts: SebConfigOptions): {
     enableURLFilter: false,
     enableZoomPage: true,
     enableZoomText: true,
+    hashedQuitPassword,
     ignoreQuitPassword: false,
     mainBrowserWindowHeight: '100%',
     mainBrowserWindowWidth: '100%',

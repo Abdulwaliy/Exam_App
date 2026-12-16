@@ -268,6 +268,7 @@ async function run() {
     assert.ok(sebXml.includes('<key>allowScreenSharing</key>\n    <false/>'));
     assert.ok(sebXml.includes('<key>allowedDisplaysMaxNumber</key>\n    <integer>1</integer>'));
     assert.ok(sebXml.includes('<key>enablePrivateClipboard</key>\n    <true/>'));
+    assert.ok(sebXml.includes('<key>hashedQuitPassword</key>'));
 
     // Activate SEB enforcement using the auto-applied hash
     await fetch(`${BASE_URL}/api/examiner/exams/${neuroExam.id}/settings`, {

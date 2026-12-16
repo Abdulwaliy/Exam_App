@@ -747,6 +747,7 @@ app.get('/api/examiner/exams/:examId/seb-config', requireExaminer, (req, res) =>
     startUrl,
     quitUrl,
     examTitle: exam.title,
+    quitPassword: EXAMINER_PASSCODE,
   });
 
   if (req.query.applyHash === '1') {
@@ -1542,6 +1543,35 @@ io.on('connection', (socket) => {
       type: 'PAPER_RETURN_REQUESTED',
       message: `${attempt.student_id} (${exam.quiz_code}) requested to return from paper to PC.`,
     });
+  });
+
+  socket.on('student:cancel_return_to_pc', () => {
+    const attemptId = socket.data.attemptId as string | undefined;
+    if (!attemptId) return;
+    const attempt = getAttemptById(attemptId);
+    if (!attempt || attempt.status !== 'SWITCHED_TO_PAPER') return;
+
+    const pendingToken = pendingReentryTokens.get(attempt.id);
+    if (socket.data.studentToken !== attempt.session_token && socket.data.studentToken !== pendingToken) {
+      return;
+    }
+
+    db.prepare(`UPDATE attempts SET paper_return_requested = 0, last_seen_utc = ? WHERE id = ?`).run(
+      nowUtcIso(),
+      attempt.id
+    );
+
+    const audit = logAuditEvent({
+      examId: attempt.exam_id,
+      attemptId: attempt.id,
+      studentId: attempt.student_id,
+      eventType: 'PAPER_RETURN_CANCELLED',
+      details: 'Student cancelled Return-to-PC request to stay on paper / exit SEB.',
+    });
+    emitAuditEntry(attempt.exam_id, audit);
+
+    const exam = getExamById(attempt.exam_id)!;
+    broadcastAttemptUpdate(exam, attempt.id);
   });
 
   socket.on('student:submit', (_payload: unknown, ack?: (r: { ok: boolean }) => void) => {
