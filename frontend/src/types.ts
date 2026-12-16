@@ -23,6 +23,7 @@ export interface ExamSummary {
   shuffle_questions?: boolean;
   seb_required: boolean;
   seb_config_key_hash?: string | null;
+  room_pin?: string | null;
   is_unlocked?: boolean;
   question_count?: number;
   student_count?: number;
@@ -63,6 +64,8 @@ export interface EnrichedAttempt {
   paper_switched_at_utc: string | null;
   paper_verification_code: string | null;
   paper_return_requested?: boolean;
+  client_ip?: string;
+  security_flags?: number;
   submitted_at_utc: string | null;
   last_seen_utc: string;
 }
@@ -90,6 +93,8 @@ export interface AuditLogRecord {
   student_id: string | null;
   event_type: string;
   details: string;
+  prev_hash?: string;
+  entry_hash?: string;
   created_at_utc: string;
 }
 

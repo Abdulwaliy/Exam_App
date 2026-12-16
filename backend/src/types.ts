@@ -23,6 +23,7 @@ export interface ExamRow {
   shuffle_questions: number; // 0 | 1
   seb_required: number; // 0 | 1
   seb_config_key_hash: string | null;
+  room_pin: string | null;
   created_at_utc: string;
 }
 
@@ -53,6 +54,9 @@ export interface AttemptRow {
   paper_switched_at_utc: string | null;
   paper_verification_code: string | null;
   paper_return_requested: number; // 0 | 1
+  client_ip: string;
+  security_flags: number;
+  went_offline_at_utc: string | null;
   submitted_at_utc: string | null;
   last_seen_utc: string;
 }
@@ -80,6 +84,8 @@ export interface AuditLogRow {
   student_id: string | null;
   event_type: string;
   details: string;
+  prev_hash: string;
+  entry_hash: string;
   created_at_utc: string;
 }
 

@@ -57,6 +57,7 @@ export function initDatabase(): void {
       shuffle_questions INTEGER NOT NULL DEFAULT 0,
       seb_required INTEGER NOT NULL DEFAULT 0,
       seb_config_key_hash TEXT,
+      room_pin TEXT,
       created_at_utc TEXT NOT NULL
     );
 
@@ -88,6 +89,9 @@ export function initDatabase(): void {
       paper_switched_at_utc TEXT,
       paper_verification_code TEXT,
       paper_return_requested INTEGER NOT NULL DEFAULT 0,
+      client_ip TEXT NOT NULL DEFAULT 'unknown',
+      security_flags INTEGER NOT NULL DEFAULT 0,
+      went_offline_at_utc TEXT,
       submitted_at_utc TEXT,
       last_seen_utc TEXT NOT NULL,
       UNIQUE(exam_id, student_id),
@@ -123,17 +127,61 @@ export function initDatabase(): void {
       student_id TEXT,
       event_type TEXT NOT NULL,
       details TEXT NOT NULL DEFAULT '',
+      prev_hash TEXT NOT NULL DEFAULT 'GENESIS',
+      entry_hash TEXT NOT NULL DEFAULT '',
       created_at_utc TEXT NOT NULL
     );
   `);
 
-  // Safe migration for existing local SQLite databases
+  // Safe migrations for existing local SQLite databases
+  const examCols = db.prepare(`PRAGMA table_info(exams)`).all() as Array<{ name: string }>;
+  if (!examCols.some((c) => c.name === 'room_pin')) {
+    db.exec(`ALTER TABLE exams ADD COLUMN room_pin TEXT;`);
+  }
+
   const attemptCols = db.prepare(`PRAGMA table_info(attempts)`).all() as Array<{ name: string }>;
   if (!attemptCols.some((c) => c.name === 'paper_return_requested')) {
     db.exec(`ALTER TABLE attempts ADD COLUMN paper_return_requested INTEGER NOT NULL DEFAULT 0;`);
   }
+  if (!attemptCols.some((c) => c.name === 'client_ip')) {
+    db.exec(`ALTER TABLE attempts ADD COLUMN client_ip TEXT NOT NULL DEFAULT 'unknown';`);
+  }
+  if (!attemptCols.some((c) => c.name === 'security_flags')) {
+    db.exec(`ALTER TABLE attempts ADD COLUMN security_flags INTEGER NOT NULL DEFAULT 0;`);
+  }
+  if (!attemptCols.some((c) => c.name === 'went_offline_at_utc')) {
+    db.exec(`ALTER TABLE attempts ADD COLUMN went_offline_at_utc TEXT;`);
+  }
+
+  const auditCols = db.prepare(`PRAGMA table_info(audit_logs)`).all() as Array<{ name: string }>;
+  if (!auditCols.some((c) => c.name === 'prev_hash')) {
+    db.exec(`ALTER TABLE audit_logs ADD COLUMN prev_hash TEXT NOT NULL DEFAULT 'GENESIS';`);
+  }
+  if (!auditCols.some((c) => c.name === 'entry_hash')) {
+    db.exec(`ALTER TABLE audit_logs ADD COLUMN entry_hash TEXT NOT NULL DEFAULT '';`);
+  }
 
   seedSyntheticExamsIfEmpty();
+}
+
+export function computeAuditHash(params: {
+  prevHash: string;
+  examId: string;
+  attemptId: string | null;
+  studentId: string | null;
+  eventType: string;
+  details: string;
+  createdAtUtc: string;
+}): string {
+  return crypto
+    .createHash('sha256')
+    .update(
+      `${params.prevHash}|${params.examId}|${params.attemptId || ''}|${params.studentId || ''}|${
+        params.eventType
+      }|${params.details}|${params.createdAtUtc}`,
+      'utf8'
+    )
+    .digest('hex');
 }
 
 export function logAuditEvent(params: {
@@ -142,18 +190,88 @@ export function logAuditEvent(params: {
   studentId?: string | null;
   eventType: string;
   details: string;
-}): void {
-  db.prepare(
-    `INSERT INTO audit_logs (exam_id, attempt_id, student_id, event_type, details, created_at_utc)
-     VALUES (?, ?, ?, ?, ?, ?)`
-  ).run(
-    params.examId,
-    params.attemptId ?? null,
-    params.studentId ?? null,
-    params.eventType,
-    params.details,
-    nowUtcIso()
-  );
+}): AuditLogRow {
+  const lastRow = db
+    .prepare(`SELECT entry_hash FROM audit_logs WHERE exam_id = ? ORDER BY id DESC LIMIT 1`)
+    .get(params.examId) as { entry_hash: string } | undefined;
+
+  const prevHash = lastRow?.entry_hash || 'GENESIS';
+  const createdAtUtc = nowUtcIso();
+  const attemptId = params.attemptId ?? null;
+  const studentId = params.studentId ?? null;
+
+  const entryHash = computeAuditHash({
+    prevHash,
+    examId: params.examId,
+    attemptId,
+    studentId,
+    eventType: params.eventType,
+    details: params.details,
+    createdAtUtc,
+  });
+
+  const info = db
+    .prepare(
+      `INSERT INTO audit_logs (
+        exam_id, attempt_id, student_id, event_type, details, prev_hash, entry_hash, created_at_utc
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .run(
+      params.examId,
+      attemptId,
+      studentId,
+      params.eventType,
+      params.details,
+      prevHash,
+      entryHash,
+      createdAtUtc
+    );
+
+  return db
+    .prepare(`SELECT * FROM audit_logs WHERE id = ?`)
+    .get(Number(info.lastInsertRowid)) as AuditLogRow;
+}
+
+export function verifyAuditChainForExam(examId: string): {
+  valid: boolean;
+  checkedCount: number;
+  brokenAtId?: number;
+} {
+  const rows = db
+    .prepare(`SELECT * FROM audit_logs WHERE exam_id = ? ORDER BY id ASC`)
+    .all(examId) as AuditLogRow[];
+
+  let expectedPrev = 'GENESIS';
+  for (const row of rows) {
+    // Legacy pre-Week-2 rows without entry_hash are skipped gracefully
+    if (!row.entry_hash) continue;
+    if (row.prev_hash !== expectedPrev) {
+      return { valid: false, checkedCount: rows.length, brokenAtId: row.id };
+    }
+    const recomputed = computeAuditHash({
+      prevHash: row.prev_hash,
+      examId: row.exam_id,
+      attemptId: row.attempt_id,
+      studentId: row.student_id,
+      eventType: row.event_type,
+      details: row.details,
+      createdAtUtc: row.created_at_utc,
+    });
+    if (recomputed !== row.entry_hash) {
+      return { valid: false, checkedCount: rows.length, brokenAtId: row.id };
+    }
+    expectedPrev = row.entry_hash;
+  }
+  return { valid: true, checkedCount: rows.length };
+}
+
+export function incrementSecurityFlags(attemptId: string): void {
+  db.prepare(`UPDATE attempts SET security_flags = security_flags + 1 WHERE id = ?`).run(attemptId);
+}
+
+export function deleteExamById(examId: string): void {
+  db.prepare(`DELETE FROM audit_logs WHERE exam_id = ?`).run(examId);
+  db.prepare(`DELETE FROM exams WHERE id = ?`).run(examId);
 }
 
 export function createExamWithQuestions(input: {
@@ -168,6 +286,7 @@ export function createExamWithQuestions(input: {
   shuffle_questions?: boolean;
   seb_required?: boolean;
   seb_config_key_hash?: string | null;
+  room_pin?: string | null;
   questions: ParsedQuestionInput[];
 }): ExamRow {
   const examId = crypto.randomUUID();
@@ -178,8 +297,8 @@ export function createExamWithQuestions(input: {
     `INSERT INTO exams (
       id, title, course_code, quiz_code, question_mode, pdf_url,
       start_time_utc, end_time_utc, allowed_student_ids,
-      shuffle_questions, seb_required, seb_config_key_hash, created_at_utc
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      shuffle_questions, seb_required, seb_config_key_hash, room_pin, created_at_utc
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     examId,
     input.title.trim(),
@@ -193,6 +312,7 @@ export function createExamWithQuestions(input: {
     input.shuffle_questions ? 1 : 0,
     input.seb_required ? 1 : 0,
     input.seb_config_key_hash?.trim() || null,
+    input.room_pin?.trim() || null,
     createdAt
   );
 

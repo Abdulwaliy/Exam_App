@@ -7,14 +7,17 @@ import {
   Coffee,
   Download,
   FileText,
+  KeyRound,
   Lock,
   LogOut,
   Maximize2,
+  ShieldAlert,
   Wifi,
   WifiOff,
 } from 'lucide-react';
 import { API_BASE, apiFetch, formatCountdown } from '../api';
 import {
+  clearLocalAttemptCache,
   downloadLocalBackupReceipt,
   getAllLocalAnswers,
   getUnsyncedAnswers,
@@ -40,10 +43,15 @@ function getStoredTokenKey(quizCode: string, studentId: string): string {
 export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
   onSwitchToExaminer,
 }) => {
-  // Login form state
+  // Login form state (supports ?quiz=CODE prefill from generated .seb files)
   const [studentIdInput, setStudentIdInput] = useState('');
   const [studentNameInput, setStudentNameInput] = useState('');
-  const [quizCodeInput, setQuizCodeInput] = useState('NEURO-101');
+  const [quizCodeInput, setQuizCodeInput] = useState(() => {
+    const param = new URLSearchParams(window.location.search).get('quiz');
+    return param ? param.toUpperCase() : 'NEURO-101';
+  });
+  const [roomPinInput, setRoomPinInput] = useState('');
+  const [pinHighlighted, setPinHighlighted] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
   const [loggingIn, setLoggingIn] = useState(false);
 
@@ -57,13 +65,14 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
   const [answers, setAnswers] = useState<Record<string, string>>({});
   const [activeQuestionIdx, setActiveQuestionIdx] = useState(0);
 
-  // Connectivity & sync state
+  // Connectivity, sync & security state
   const [isOnline, setIsOnline] = useState<boolean>(navigator.onLine);
   const [unsyncedCount, setUnsyncedCount] = useState(0);
   const [syncing, setSyncing] = useState(false);
   const [serverOffsetMs, setServerOffsetMs] = useState(0);
   const [nowTickMs, setNowTickMs] = useState(Date.now());
   const [isFullscreen, setIsFullscreen] = useState<boolean>(Boolean(document.fullscreenElement));
+  const [restrictedNotice, setRestrictedNotice] = useState<string | null>(null);
 
   // Action modals
   const [showBreakModal, setShowBreakModal] = useState(false);
@@ -72,6 +81,24 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
   const [showSubmitModal, setShowSubmitModal] = useState(false);
 
   const socketRef = useRef<Socket | null>(null);
+  const lastSecurityEmitRef = useRef<number>(0);
+  const noticeTimerRef = useRef<number | null>(null);
+
+  const showSecurityWarning = useCallback((msg: string, eventType: string, details: string) => {
+    setRestrictedNotice(msg);
+    if (noticeTimerRef.current) {
+      window.clearTimeout(noticeTimerRef.current);
+    }
+    noticeTimerRef.current = window.setTimeout(() => {
+      setRestrictedNotice(null);
+    }, 3000);
+
+    const now = Date.now();
+    if (now - lastSecurityEmitRef.current >= 2500) {
+      lastSecurityEmitRef.current = now;
+      socketRef.current?.emit('student:focus_event', { type: eventType, details });
+    }
+  }, []);
 
   const updateServerOffset = useCallback((serverTimeUtc?: string) => {
     if (!serverTimeUtc) return;
@@ -93,24 +120,28 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
       setQuestions(data.questions);
 
       if (!data.reentryPending) {
-        await seedLocalFromServer(targetAttemptId, data.answers);
-        const allLocal = await getAllLocalAnswers(targetAttemptId);
+        await seedLocalFromServer(targetAttemptId, token, data.answers);
+        const allLocal = await getAllLocalAnswers(targetAttemptId, token);
         const map: Record<string, string> = {};
         for (const item of allLocal) {
           map[item.questionId] = item.answerText;
         }
         setAnswers(map);
-        const pending = await getUnsyncedAnswers(targetAttemptId);
+        const pending = await getUnsyncedAnswers(targetAttemptId, token);
         setUnsyncedCount(pending.length);
+
+        if (data.attempt.status === 'SUBMITTED' && pending.length === 0) {
+          await clearLocalAttemptCache(targetAttemptId);
+        }
       }
     },
     [updateServerOffset]
   );
 
-  // Flush unsynced IndexedDB answers to server via WebSocket or HTTP fallback
+  // Flush encrypted & SHA-256 signed IndexedDB answers to server
   const flushOfflineAnswers = useCallback(async () => {
     if (!attemptId || !sessionToken || reentryPending) return;
-    const unsynced = await getUnsyncedAnswers(attemptId);
+    const unsynced = await getUnsyncedAnswers(attemptId, sessionToken);
     setUnsyncedCount(unsynced.length);
     if (unsynced.length === 0) return;
 
@@ -120,6 +151,7 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
       answerText: u.answerText,
       clientUpdatedAt: u.clientUpdatedAt,
       revision: u.revision,
+      signature: u.signature,
     }));
 
     try {
@@ -150,10 +182,10 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
         attemptId,
         unsynced.map((u) => ({ questionId: u.questionId, revision: u.revision }))
       );
-      const remaining = await getUnsyncedAnswers(attemptId);
+      const remaining = await getUnsyncedAnswers(attemptId, sessionToken);
       setUnsyncedCount(remaining.length);
     } catch {
-      // Remain safely stored in IndexedDB until next retry
+      // Encrypted answers remain safely stored in IndexedDB until next retry
     } finally {
       setSyncing(false);
     }
@@ -168,34 +200,45 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
       const tokenKey = getStoredTokenKey(quizCodeInput, studentIdInput);
       const existingSessionToken = localStorage.getItem(tokenKey) || undefined;
 
-      const resp = await apiFetch<{
-        attemptId: string;
-        sessionToken: string;
-        reentryPending: boolean;
-        attempt: EnrichedAttempt;
-        server_time_utc: string;
-      }>('/api/student/login', {
+      const res = await fetch(`${API_BASE}/api/student/login`, {
         method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           studentId: studentIdInput.trim(),
           studentName: studentNameInput.trim(),
           quizCode: quizCodeInput.trim(),
+          roomPin: roomPinInput.trim() || undefined,
           existingSessionToken,
         }),
       });
 
-      if (!resp.reentryPending) {
-        localStorage.setItem(tokenKey, resp.sessionToken);
+      const body = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        room_pin_required?: boolean;
+        attemptId?: string;
+        sessionToken?: string;
+        reentryPending?: boolean;
+        attempt?: EnrichedAttempt;
+        server_time_utc?: string;
+      };
+
+      if (!res.ok) {
+        if (body.room_pin_required) {
+          setPinHighlighted(true);
+        }
+        throw new Error(body.error || `Login failed (${res.status})`);
       }
 
-      setAttemptId(resp.attemptId);
-      setSessionToken(resp.sessionToken);
-      setReentryPending(resp.reentryPending);
-      updateServerOffset(resp.server_time_utc);
+      if (!body.reentryPending && body.sessionToken) {
+        localStorage.setItem(tokenKey, body.sessionToken);
+      }
 
-      await loadFullSession(resp.attemptId, resp.sessionToken);
+      setAttemptId(body.attemptId!);
+      setSessionToken(body.sessionToken!);
+      setReentryPending(Boolean(body.reentryPending));
+      updateServerOffset(body.server_time_utc);
 
-      // Request fullscreen when entering exam
+      await loadFullSession(body.attemptId!, body.sessionToken!);
       document.documentElement.requestFullscreen?.().catch(() => {});
     } catch (err) {
       setLoginError((err as Error).message);
@@ -276,7 +319,15 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
       sock.disconnect();
       socketRef.current = null;
     };
-  }, [attemptId, sessionToken, exam?.quiz_code, attempt?.student_id, flushOfflineAnswers, loadFullSession, updateServerOffset]);
+  }, [
+    attemptId,
+    sessionToken,
+    exam?.quiz_code,
+    attempt?.student_id,
+    flushOfflineAnswers,
+    loadFullSession,
+    updateServerOffset,
+  ]);
 
   // Periodic 2.5s auto-sync loop + browser online/offline listeners
   useEffect(() => {
@@ -307,9 +358,9 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
     return () => clearInterval(t);
   }, []);
 
-  // Anti-close & focus/fullscreen telemetry while exam is active
+  // Anti-close, focus/fullscreen telemetry, and STRICT NO COPY/CUT/PASTE/DEVTOOLS enforcement
   useEffect(() => {
-    if (!attempt || attempt.status !== 'ACTIVE') return;
+    if (!attempt || (attempt.status !== 'ACTIVE' && attempt.status !== 'BREAK_REQUESTED')) return;
 
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
       e.preventDefault();
@@ -344,26 +395,82 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
       }
     };
 
+    const blockClipboard = (e: ClipboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      showSecurityWarning(
+        'Copy, cut, and paste are disabled during this examination.',
+        'CLIPBOARD_BLOCKED',
+        `Blocked student ${e.type} attempt.`
+      );
+    };
+
+    const blockContextMenu = (e: MouseEvent) => {
+      e.preventDefault();
+    };
+
+    const blockShortcuts = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+
+      // Block Copy / Cut / Paste keyboard shortcuts
+      if (mod && (key === 'c' || key === 'v' || key === 'x')) {
+        e.preventDefault();
+        e.stopPropagation();
+        showSecurityWarning(
+          'Copy, cut, and paste keyboard shortcuts are disabled.',
+          'CLIPBOARD_BLOCKED',
+          `Blocked keyboard shortcut Ctrl/Cmd+${key.toUpperCase()}.`
+        );
+        return;
+      }
+
+      // Block Print, Save Page, View Source, and DevTools shortcuts
+      if (
+        (mod && (key === 'p' || key === 's' || key === 'u')) ||
+        e.key === 'F12' ||
+        (mod && e.shiftKey && (key === 'i' || key === 'j' || key === 'c'))
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        showSecurityWarning(
+          'Browser print, save, and developer shortcuts are prohibited.',
+          'RESTRICTED_SHORTCUT_BLOCKED',
+          `Blocked restricted shortcut (${e.key}).`
+        );
+      }
+    };
+
     window.addEventListener('beforeunload', onBeforeUnload);
     document.addEventListener('visibilitychange', onVisibilityChange);
     window.addEventListener('blur', onBlur);
     document.addEventListener('fullscreenchange', onFullscreenChange);
+    document.addEventListener('copy', blockClipboard, true);
+    document.addEventListener('cut', blockClipboard, true);
+    document.addEventListener('paste', blockClipboard, true);
+    document.addEventListener('contextmenu', blockContextMenu, true);
+    document.addEventListener('keydown', blockShortcuts, true);
 
     return () => {
       window.removeEventListener('beforeunload', onBeforeUnload);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       window.removeEventListener('blur', onBlur);
       document.removeEventListener('fullscreenchange', onFullscreenChange);
+      document.removeEventListener('copy', blockClipboard, true);
+      document.removeEventListener('cut', blockClipboard, true);
+      document.removeEventListener('paste', blockClipboard, true);
+      document.removeEventListener('contextmenu', blockContextMenu, true);
+      document.removeEventListener('keydown', blockShortcuts, true);
     };
-  }, [attempt]);
+  }, [attempt, showSecurityWarning]);
 
   const handleAnswerChange = async (questionId: string, text: string) => {
-    if (!attemptId || !attempt) return;
+    if (!attemptId || !sessionToken || !attempt) return;
     if (attempt.status !== 'ACTIVE' && attempt.status !== 'BREAK_REQUESTED') return;
 
     setAnswers((prev) => ({ ...prev, [questionId]: text }));
-    await saveLocalAnswer({ attemptId, questionId, answerText: text });
-    const pending = await getUnsyncedAnswers(attemptId);
+    await saveLocalAnswer({ attemptId, questionId, answerText: text, sessionToken });
+    const pending = await getUnsyncedAnswers(attemptId, sessionToken);
     setUnsyncedCount(pending.length);
   };
 
@@ -381,7 +488,6 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
         void loadFullSession(attemptId, sessionToken!);
       });
     } else {
-      // Offline paper switch: freeze locally right away
       const localFreezeIso = new Date(Date.now() + serverOffsetMs).toISOString();
       setAttempt({
         ...attempt,
@@ -402,7 +508,6 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
     setShowSubmitModal(false);
   };
 
-  // Authoritative live countdown computation
   const authoritativeNowMs = nowTickMs + serverOffsetMs;
 
   const secondsUntilStart = useMemo(() => {
@@ -418,7 +523,6 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
     return Math.max(0, Math.ceil((Date.parse(attempt.effective_end_utc) - authoritativeNowMs) / 1000));
   }, [attempt, authoritativeNowMs]);
 
-  // Subtle dynamic anti-photo watermark SVG data URI
   const watermarkStyle = useMemo(() => {
     if (!attempt) return {};
     const stamp = `${attempt.student_id} • ${new Date(authoritativeNowMs).toISOString().slice(0, 16)}Z`;
@@ -451,8 +555,8 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
         <div className="max-w-md w-full mx-auto bg-white border border-slate-300 rounded-md shadow-xs p-7">
           <h1 className="text-xl font-bold text-slate-900 mb-1">Student Examination Sign-In</h1>
           <p className="text-sm text-slate-600 mb-6">
-            Enter your Student ID and the Quiz Code provided by your examiner. Once started, closing or
-            switching out of the exam window is not permitted.
+            Enter your Student ID, Quiz Code, and Classroom PIN (if displayed on your room whiteboard).
+            Once started, copy/paste and closing the exam window are disabled.
           </p>
 
           {loginError && (
@@ -485,21 +589,43 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
               />
             </div>
 
-            <div>
-              <label className="block text-sm font-medium text-slate-800 mb-1">Quiz Code *</label>
-              <input
-                type="text"
-                required
-                placeholder="e.g., NEURO-101"
-                value={quizCodeInput}
-                onChange={(e) => setQuizCodeInput(e.target.value.toUpperCase())}
-                className="w-full px-3 py-2 border border-slate-300 rounded-sm text-sm font-mono uppercase focus:outline-none focus:border-slate-800"
-              />
-              <p className="text-xs text-slate-500 mt-1">
-                Demo synthetic codes: <code className="bg-slate-100 px-1">NEURO-101</code> or{' '}
-                <code className="bg-slate-100 px-1">CS-204</code>
-              </p>
+            <div className="grid grid-cols-3 gap-3">
+              <div className="col-span-2">
+                <label className="block text-sm font-medium text-slate-800 mb-1">Quiz Code *</label>
+                <input
+                  type="text"
+                  required
+                  placeholder="e.g., NEURO-101"
+                  value={quizCodeInput}
+                  onChange={(e) => setQuizCodeInput(e.target.value.toUpperCase())}
+                  className="w-full px-3 py-2 border border-slate-300 rounded-sm text-sm font-mono uppercase focus:outline-none focus:border-slate-800"
+                />
+              </div>
+
+              <div>
+                <label className="block text-sm font-medium text-slate-800 mb-1 flex items-center gap-1">
+                  <KeyRound className="w-3.5 h-3.5" />
+                  <span>Room PIN</span>
+                </label>
+                <input
+                  type="text"
+                  maxLength={8}
+                  placeholder="Optional"
+                  value={roomPinInput}
+                  onChange={(e) => setRoomPinInput(e.target.value.toUpperCase())}
+                  className={`w-full px-3 py-2 border rounded-sm text-sm font-mono uppercase focus:outline-none ${
+                    pinHighlighted
+                      ? 'border-amber-600 bg-amber-50 focus:border-amber-800'
+                      : 'border-slate-300 focus:border-slate-800'
+                  }`}
+                />
+              </div>
             </div>
+
+            <p className="text-xs text-slate-500">
+              Demo synthetic codes: <code className="bg-slate-100 px-1">NEURO-101</code> or{' '}
+              <code className="bg-slate-100 px-1">CS-204</code>
+            </p>
 
             <button
               type="submit"
@@ -512,14 +638,14 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
         </div>
 
         <div className="text-center text-xs text-slate-500">
-          Compatible with Safe Exam Browser (Windows &amp; macOS) &bull; Local Offline Auto-Save Active
+          Safe Exam Browser Compatible (Windows &amp; macOS) &bull; AES-GCM Encrypted Offline Storage
         </div>
       </div>
     );
   }
 
   // -------------------------------------------------------------------------
-  // 2. Re-Entry Pending Examiner Approval (Crash / Duplicate Login Lock)
+  // 2. Re-Entry / Paper-to-PC Pending Examiner Approval
   // -------------------------------------------------------------------------
   if (reentryPending || attempt.status === 'REENTRY_PENDING') {
     return (
@@ -629,7 +755,7 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
   }
 
   // -------------------------------------------------------------------------
-  // 5. Switched to Paper Freeze Screen
+  // 5. Switched to Paper Freeze Screen (+ Return to PC Request)
   // -------------------------------------------------------------------------
   if (attempt.status === 'SWITCHED_TO_PAPER') {
     return (
@@ -658,7 +784,7 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
               <strong>Sync Status:</strong>{' '}
               {unsyncedCount === 0
                 ? 'All digital answers synced to Examiner Dashboard'
-                : `${unsyncedCount} answer(s) saved locally — will auto-sync on Wi-Fi reconnect`}
+                : `${unsyncedCount} encrypted answer(s) saved locally — will auto-sync on reconnect`}
             </div>
           </div>
 
@@ -698,17 +824,19 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
             <button
               type="button"
               onClick={() =>
+                sessionToken &&
                 void downloadLocalBackupReceipt({
                   studentId: attempt.student_id,
                   quizCode: exam.quiz_code,
                   attemptId: attempt.id,
+                  sessionToken,
                   paperVerificationCode: attempt.paper_verification_code,
                 })
               }
               className="inline-flex items-center gap-2 px-4 py-2 border border-slate-400 hover:bg-slate-100 text-slate-900 text-sm font-medium rounded-sm cursor-pointer"
             >
               <Download className="w-4 h-4" />
-              Download Local Backup File (.json)
+              Download Signed Backup (.json)
             </button>
             <a
               href="/seb-quit"
@@ -753,13 +881,36 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
   }
 
   // -------------------------------------------------------------------------
-  // 7. Active Locked Examination Workspace
+  // 7. Active Locked Examination Workspace (Copy / Cut / Paste / Drop Disabled)
   // -------------------------------------------------------------------------
   const currentQuestion = questions[activeQuestionIdx];
   const answeredCount = questions.filter((q) => (answers[q.id] || '').trim().length > 0).length;
 
+  const preventDragDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+    showSecurityWarning(
+      'Dragging and dropping text is disabled during this examination.',
+      'DRAG_DROP_BLOCKED',
+      'Blocked drag/drop text attempt.'
+    );
+  };
+
+  const preventClipboardInline = (e: React.ClipboardEvent) => {
+    e.preventDefault();
+    e.stopPropagation();
+  };
+
   return (
-    <div className="min-h-screen flex flex-col bg-white" style={watermarkStyle}>
+    <div
+      className="min-h-screen flex flex-col bg-white select-none"
+      style={watermarkStyle}
+      onCopy={preventClipboardInline}
+      onCut={preventClipboardInline}
+      onPaste={preventClipboardInline}
+      onDrop={preventDragDrop}
+      onDragOver={(e) => e.preventDefault()}
+    >
       {/* Top Authoritative Status & Control Bar */}
       <header className="bg-slate-900 text-white px-5 py-3 flex flex-wrap items-center justify-between gap-4 border-b border-slate-800 sticky top-0 z-20">
         <div>
@@ -770,7 +921,7 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          {/* Live Offline-First Sync Badge */}
+          {/* Live Offline-First Encrypted Sync Badge */}
           <div
             className={`flex items-center gap-1.5 px-2.5 py-1 rounded-sm text-xs font-medium border ${
               !isOnline
@@ -783,7 +934,7 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
             {isOnline ? <Wifi className="w-3.5 h-3.5" /> : <WifiOff className="w-3.5 h-3.5" />}
             <span>
               {!isOnline
-                ? `Offline — Saved Locally (${unsyncedCount} queued)`
+                ? `Offline — Encrypted Locally (${unsyncedCount} queued)`
                 : unsyncedCount > 0 || syncing
                 ? 'Syncing...'
                 : 'Saved & Synced'}
@@ -801,7 +952,6 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
             {formatCountdown(remainingExamSeconds)}
           </div>
 
-          {/* Break Request Button */}
           {attempt.status === 'BREAK_REQUESTED' ? (
             <span className="px-3 py-1.5 bg-amber-700 text-white text-xs font-medium rounded-sm">
               Break Requested (Awaiting Examiner...)
@@ -816,7 +966,6 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
             </button>
           )}
 
-          {/* Switch to Paper Fallback */}
           <button
             type="button"
             onClick={() => setShowPaperModal(true)}
@@ -825,7 +974,6 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
             Switch to Paper
           </button>
 
-          {/* Final Submit */}
           <button
             type="button"
             onClick={() => setShowSubmitModal(true)}
@@ -836,7 +984,15 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
         </div>
       </header>
 
-      {/* Fullscreen Reminder Banner (if tested outside SEB and exited fullscreen) */}
+      {/* Restricted Action Warning Banner (Copy / Paste / Shortcut Blocked) */}
+      {restrictedNotice && (
+        <div className="bg-red-900 text-white px-5 py-2 text-xs font-medium flex items-center gap-2">
+          <ShieldAlert className="w-4 h-4 text-red-200 shrink-0" />
+          <span>{restrictedNotice}</span>
+        </div>
+      )}
+
+      {/* Fullscreen Reminder Banner */}
       {!isFullscreen && (
         <div className="bg-amber-50 border-b border-amber-300 px-5 py-2 flex items-center justify-between text-xs text-amber-900">
           <span>
@@ -858,14 +1014,14 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
       {!isOnline && (
         <div className="bg-amber-100 border-b border-amber-300 px-5 py-2 text-xs text-amber-950 flex items-center justify-between">
           <span>
-            <strong>Network disconnected:</strong> Every word you type is safely saved on this computer
-            and will sync automatically when Wi-Fi returns. You may keep typing or click{' '}
+            <strong>Network disconnected:</strong> Every word you type is encrypted and saved on this
+            computer and will sync automatically when Wi-Fi returns. You may keep typing or click{' '}
             <strong>Switch to Paper</strong> at any time.
           </span>
         </div>
       )}
 
-      {/* Main Writing Workspace: Split-Screen PDF Mode vs. Structured Questions Mode */}
+      {/* Main Writing Workspace */}
       {exam.question_mode === 'PDF_SPLIT' && exam.pdf_url ? (
         <div className="flex-1 grid grid-cols-1 lg:grid-cols-2 min-h-0">
           <div className="border-r border-slate-300 bg-slate-100 flex flex-col min-h-[75vh]">
@@ -881,7 +1037,8 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
 
           <div className="p-6 overflow-y-auto space-y-6">
             <div className="text-sm text-slate-600 border-b border-slate-200 pb-2">
-              Type your numbered responses below ({answeredCount}/{questions.length} answered).
+              Type your numbered responses below ({answeredCount}/{questions.length} answered &bull;
+              Copy/Paste disabled).
             </div>
             {questions.map((q, idx) => {
               const val = answers[q.id] || '';
@@ -897,9 +1054,13 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
                   <textarea
                     rows={8}
                     value={val}
+                    onCopy={preventClipboardInline}
+                    onCut={preventClipboardInline}
+                    onPaste={preventClipboardInline}
+                    onDrop={preventDragDrop}
                     onChange={(e) => void handleAnswerChange(q.id, e.target.value)}
                     placeholder={`Type your answer for Question ${idx + 1} here...`}
-                    className="w-full p-3 border border-slate-300 rounded-sm text-sm leading-relaxed focus:outline-none focus:border-slate-800"
+                    className="w-full p-3 border border-slate-300 rounded-sm text-sm leading-relaxed focus:outline-none focus:border-slate-800 select-text"
                   />
                 </div>
               );
@@ -940,7 +1101,8 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
 
             <div className="text-xs text-slate-500 border-t border-slate-200 pt-3 space-y-1">
               <div>Green = Response saved</div>
-              <div>Auto-saves locally on every keystroke</div>
+              <div>Copy &amp; paste disabled</div>
+              <div>Encrypted local auto-save active</div>
             </div>
           </aside>
 
@@ -991,9 +1153,15 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
                     <textarea
                       rows={currentQuestion.question_type === 'ESSAY' ? 15 : 6}
                       value={answers[currentQuestion.id] || ''}
+                      onCopy={preventClipboardInline}
+                      onCut={preventClipboardInline}
+                      onPaste={preventClipboardInline}
+                      onDrop={preventDragDrop}
+                      autoComplete="off"
+                      spellCheck={false}
                       onChange={(e) => void handleAnswerChange(currentQuestion.id, e.target.value)}
-                      placeholder="Type your response here. Your work is saved automatically as you type..."
-                      className="w-full p-4 border border-slate-300 rounded-sm text-base leading-relaxed bg-white/95 focus:outline-none focus:border-slate-900"
+                      placeholder="Type your response here. Copy and paste are disabled; your work is encrypted and auto-saved as you type..."
+                      className="w-full p-4 border border-slate-300 rounded-sm text-base leading-relaxed bg-white/95 focus:outline-none focus:border-slate-900 select-text"
                     />
                     <div className="flex justify-between items-center mt-2 text-xs text-slate-500">
                       <span>
@@ -1002,7 +1170,7 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
                           ? (answers[currentQuestion.id] || '').trim().split(/\s+/).length
                           : 0}
                       </span>
-                      <span>Saved locally &amp; auto-synced to examiner dashboard</span>
+                      <span>AES-GCM encrypted locally &amp; synced live to examiner</span>
                     </div>
                   </div>
                 )}
@@ -1083,7 +1251,8 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
             <p className="text-sm text-slate-600 mb-4">
               Everything you have already typed ({answeredCount} of {questions.length} questions) is
               safely preserved and will not be lost. Your digital attempt will freeze with a timestamp
-              and verification code so you can finish the rest on paper.
+              and verification code so you can finish on paper (and the examiner can switch you back to
+              PC later if needed).
             </p>
             <div className="flex justify-end gap-2">
               <button

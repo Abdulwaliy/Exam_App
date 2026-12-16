@@ -3,15 +3,19 @@ import { io, type Socket } from 'socket.io-client';
 import {
   AlertCircle,
   CheckCircle,
+  Clock,
   Download,
   FileSpreadsheet,
   FileUp,
+  KeyRound,
   PauseCircle,
   PlayCircle,
   Plus,
   Printer,
   RefreshCw,
   Shield,
+  ShieldAlert,
+  ShieldCheck,
   Trash2,
   Users,
 } from 'lucide-react';
@@ -34,6 +38,7 @@ interface DashboardPayload {
   answersByAttempt: Record<string, AnswerRecord[]>;
   gradesByAttempt: Record<string, GradeRecord[]>;
   auditLogs: AuditLogRecord[];
+  auditVerification?: { valid: boolean; checkedCount: number; brokenAtId?: number };
   server_time_utc: string;
 }
 
@@ -50,6 +55,12 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
   const [selectedAttemptId, setSelectedAttemptId] = useState<string | null>(null);
   const [activeSubTab, setActiveSubTab] = useState<'students' | 'audit' | 'settings'>('students');
   const [allowBreakWindowClose, setAllowBreakWindowClose] = useState(false);
+
+  // Audit filter states
+  const [auditStudentFilter, setAuditStudentFilter] = useState<string>('ALL');
+  const [auditCategoryFilter, setAuditCategoryFilter] = useState<
+    'ALL' | 'SECURITY' | 'BREAK_PAPER' | 'SESSION'
+  >('ALL');
 
   // Clock sync
   const [serverOffsetMs, setServerOffsetMs] = useState(0);
@@ -72,7 +83,7 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
       .slice(0, 16)
   );
   const [newRosterText, setNewRosterText] = useState('');
-  const [newShuffle, setNewShuffle] = useState(false);
+  const [newShuffle, setNewShuffle] = useState(true);
   const [newSebRequired, setNewSebRequired] = useState(false);
   const [newSebHash, setNewSebHash] = useState('');
   const [newPdfUrl, setNewPdfUrl] = useState<string | null>(null);
@@ -84,7 +95,9 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
   const [creating, setCreating] = useState(false);
 
   // Grading local edits
-  const [gradeInputs, setGradeInputs] = useState<Record<string, { marks: string; feedback: string }>>({});
+  const [gradeInputs, setGradeInputs] = useState<Record<string, { marks: string; feedback: string }>>(
+    {}
+  );
   const [gradeSavedMsg, setGradeSavedMsg] = useState<string | null>(null);
 
   const socketRef = useRef<Socket | null>(null);
@@ -105,7 +118,10 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
       );
       updateOffset(data.server_time_utc);
       setExams(data.exams);
-      setSelectedExamId((prev) => prev || data.exams[0]?.id || null);
+      setSelectedExamId((prev) => {
+        if (prev && data.exams.some((e) => e.id === prev)) return prev;
+        return data.exams[0]?.id || null;
+      });
     },
     [updateOffset]
   );
@@ -150,7 +166,10 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
   }, [token, loadExamsList]);
 
   useEffect(() => {
-    if (!token || !selectedExamId) return;
+    if (!token || !selectedExamId) {
+      setDashboard(null);
+      return;
+    }
     void loadExamDashboard(token, selectedExamId);
   }, [token, selectedExamId, loadExamDashboard]);
 
@@ -209,31 +228,16 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
       }
     );
 
-    sock.on(
-      'dashboard:audit_added',
-      (payload: {
-        exam_id: string;
-        student_id: string;
-        event_type: string;
-        details: string;
-        created_at_utc: string;
-      }) => {
-        if (payload.exam_id !== selectedExamId) return;
-        setDashboard((prev) => {
-          if (!prev) return prev;
-          const nextLog: AuditLogRecord = {
-            id: Date.now(),
-            exam_id: payload.exam_id,
-            attempt_id: null,
-            student_id: payload.student_id,
-            event_type: payload.event_type,
-            details: payload.details,
-            created_at_utc: payload.created_at_utc,
-          };
-          return { ...prev, auditLogs: [nextLog, ...prev.auditLogs] };
-        });
-      }
-    );
+    sock.on('dashboard:audit_added', (payload: AuditLogRecord) => {
+      if (payload.exam_id !== selectedExamId) return;
+      setDashboard((prev) => {
+        if (!prev) return prev;
+        return {
+          ...prev,
+          auditLogs: [payload, ...prev.auditLogs.filter((l) => l.id !== payload.id)],
+        };
+      });
+    });
 
     sock.on('examiners:summary_tick', () => {
       void loadExamsList(token);
@@ -245,7 +249,6 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
     };
   }, [token, selectedExamId, loadExamsList, updateOffset]);
 
-  // Switch Socket room when switching class tabs
   useEffect(() => {
     if (socketRef.current?.connected && token && selectedExamId) {
       socketRef.current.emit('examiner:join', { token, examId: selectedExamId });
@@ -264,7 +267,6 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
     [dashboard, selectedAttemptId]
   );
 
-  // Sync grade inputs when switching selected student
   useEffect(() => {
     if (!dashboard || !selectedAttemptId) return;
     const grades = dashboard.gradesByAttempt[selectedAttemptId] || [];
@@ -308,6 +310,58 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
     });
   };
 
+  // Week 2 Examiner HTTP Controls
+  const handleRoomPinAction = async (action: 'generate' | 'clear') => {
+    if (!token || !dashboard) return;
+    await apiFetch(`/api/examiner/exams/${dashboard.exam.id}/room-pin`, {
+      method: 'POST',
+      headers: { 'x-examiner-token': token },
+      body: JSON.stringify({ action }),
+    });
+    await loadExamDashboard(token, dashboard.exam.id);
+  };
+
+  const handleExtendTime = async (minutes: number, attemptId?: string) => {
+    if (!token || !dashboard) return;
+    await apiFetch(`/api/examiner/exams/${dashboard.exam.id}/extend-time`, {
+      method: 'POST',
+      headers: { 'x-examiner-token': token },
+      body: JSON.stringify({ minutes, attemptId }),
+    });
+    await loadExamDashboard(token, dashboard.exam.id);
+  };
+
+  const handleSaveSettings = async (params: {
+    seb_required?: boolean;
+    seb_config_key_hash?: string | null;
+    shuffle_questions?: boolean;
+  }) => {
+    if (!token || !dashboard) return;
+    await apiFetch(`/api/examiner/exams/${dashboard.exam.id}/settings`, {
+      method: 'PATCH',
+      headers: { 'x-examiner-token': token },
+      body: JSON.stringify(params),
+    });
+    await loadExamDashboard(token, dashboard.exam.id);
+  };
+
+  const handleDeleteExam = async () => {
+    if (!token || !dashboard) return;
+    if (
+      !window.confirm(
+        `Delete examination "${dashboard.exam.title}" (${dashboard.exam.quiz_code}) and all its records?`
+      )
+    ) {
+      return;
+    }
+    await apiFetch(`/api/examiner/exams/${dashboard.exam.id}`, {
+      method: 'DELETE',
+      headers: { 'x-examiner-token': token },
+    });
+    setSelectedExamId(null);
+    await loadExamsList(token);
+  };
+
   const handleSaveGrade = async (questionId: string) => {
     if (!token || !selectedAttemptId || !selectedExamId) return;
     const entry = gradeInputs[questionId] || { marks: '0', feedback: '' };
@@ -326,7 +380,6 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
     await loadExamDashboard(token, selectedExamId);
   };
 
-  // File Parsing (.docx / .csv) & PDF Upload
   const handleDocxOrCsvSelect = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file || !token) return;
@@ -428,18 +481,43 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
     }
   };
 
-  const handleToggleSeb = async (sebReq: boolean, sebHash: string | null) => {
-    if (!token || !dashboard) return;
-    await apiFetch(`/api/examiner/exams/${dashboard.exam.id}/settings`, {
-      method: 'PATCH',
-      headers: { 'x-examiner-token': token },
-      body: JSON.stringify({
-        seb_required: sebReq,
-        seb_config_key_hash: sebHash,
-      }),
+  // Filtered audit logs
+  const filteredAuditLogs = useMemo(() => {
+    if (!dashboard) return [];
+    return dashboard.auditLogs.filter((log) => {
+      if (auditStudentFilter !== 'ALL' && (log.student_id || 'SYSTEM') !== auditStudentFilter) {
+        return false;
+      }
+      if (auditCategoryFilter === 'SECURITY') {
+        return (
+          log.event_type.includes('BLOCKED') ||
+          log.event_type.includes('BLUR') ||
+          log.event_type.includes('HIDDEN') ||
+          log.event_type.includes('FULLSCREEN') ||
+          log.event_type.includes('BURST') ||
+          log.event_type.includes('TAMPERED') ||
+          log.event_type.includes('PIN_FAILED')
+        );
+      }
+      if (auditCategoryFilter === 'BREAK_PAPER') {
+        return log.event_type.includes('BREAK') || log.event_type.includes('PAPER');
+      }
+      if (auditCategoryFilter === 'SESSION') {
+        return (
+          log.event_type.includes('LOGIN') ||
+          log.event_type.includes('SUBMIT') ||
+          log.event_type.includes('REENTRY') ||
+          log.event_type.includes('OFFLINE')
+        );
+      }
+      return true;
     });
-    await loadExamDashboard(token, dashboard.exam.id);
-  };
+  }, [dashboard, auditStudentFilter, auditCategoryFilter]);
+
+  const distinctIps = useMemo(() => {
+    if (!dashboard) return 0;
+    return new Set(dashboard.attempts.map((a) => a.client_ip || 'unknown')).size;
+  }, [dashboard]);
 
   // -------------------------------------------------------------------------
   // Examiner Login Screen
@@ -464,8 +542,8 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
         <div className="max-w-md w-full mx-auto bg-white border border-slate-300 rounded-md p-7">
           <h1 className="text-xl font-bold text-slate-900 mb-1">Examiner Sign-In</h1>
           <p className="text-sm text-slate-600 mb-5">
-            Sign in to upload exams, monitor live student scripts across concurrent classes, approve
-            breaks, and export graded responses.
+            Sign in to upload exams, generate Safe Exam Browser lockdown files, display Whiteboard Room
+            PINs, monitor live student scripts, and export graded scripts.
           </p>
 
           {authError && (
@@ -501,13 +579,12 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
         </div>
 
         <div className="text-center text-xs text-slate-500">
-          Authoritative Server Clock &bull; Multi-Class Concurrent Exam Control
+          HMAC-Signed Examiner Auth &bull; SHA-256 Hash-Chained Audit Log
         </div>
       </div>
     );
   }
 
-  // Global cross-class alerts
   const examsWithAlerts = exams.filter((e) => (e.alert_count || 0) > 0);
 
   return (
@@ -609,55 +686,112 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
       {/* Selected Exam Dashboard Body */}
       {dashboard ? (
         <div className="flex-1 flex flex-col p-6 max-w-7xl w-full mx-auto space-y-5">
-          {/* Exam Overview Bar */}
-          <div className="bg-white border border-slate-300 rounded-md p-4 flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="px-2 py-0.5 bg-slate-900 text-white text-xs font-mono font-bold rounded-sm">
-                  Quiz Code: {dashboard.exam.quiz_code}
-                </span>
-                <span className="text-xs text-slate-500 font-mono">
-                  {dashboard.exam.course_code} &bull; {dashboard.questions.length} Questions &bull;{' '}
-                  {dashboard.exam.question_mode === 'PDF_SPLIT' ? 'Split-Screen PDF' : 'Structured'}
-                </span>
-                {dashboard.exam.seb_required && (
-                  <span className="px-2 py-0.5 bg-emerald-100 border border-emerald-400 text-emerald-900 text-xs font-medium rounded-sm">
-                    SEB Lockdown Active
+          {/* Exam Overview + Whiteboard Room PIN + Class Time Extension Bar */}
+          <div className="bg-white border border-slate-300 rounded-md p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="px-2 py-0.5 bg-slate-900 text-white text-xs font-mono font-bold rounded-sm">
+                    Quiz Code: {dashboard.exam.quiz_code}
                   </span>
-                )}
+                  <span className="text-xs text-slate-500 font-mono">
+                    {dashboard.exam.course_code} &bull; {dashboard.questions.length} Questions &bull;{' '}
+                    {dashboard.exam.question_mode === 'PDF_SPLIT' ? 'Split-Screen PDF' : 'Structured'}
+                  </span>
+                  {dashboard.exam.seb_required && (
+                    <span className="px-2 py-0.5 bg-emerald-100 border border-emerald-400 text-emerald-900 text-xs font-medium rounded-sm">
+                      SEB Lockdown Active
+                    </span>
+                  )}
+                  {dashboard.exam.shuffle_questions && (
+                    <span className="px-2 py-0.5 bg-slate-100 border border-slate-300 text-slate-700 text-xs rounded-sm">
+                      Questions &amp; Options Shuffled
+                    </span>
+                  )}
+                </div>
+                <h2 className="text-lg font-bold text-slate-900 mt-1">{dashboard.exam.title}</h2>
+                <div className="text-xs text-slate-600">
+                  Scheduled Window: {new Date(dashboard.exam.start_time_utc).toLocaleString()} &rarr;{' '}
+                  {new Date(dashboard.exam.end_time_utc).toLocaleString()} &bull;{' '}
+                  <strong>Headcount:</strong> {dashboard.attempts.length} logged in ({distinctIps}{' '}
+                  distinct IP{distinctIps === 1 ? '' : 's'})
+                </div>
               </div>
-              <h2 className="text-lg font-bold text-slate-900 mt-1">{dashboard.exam.title}</h2>
-              <div className="text-xs text-slate-600">
-                Scheduled Window: {new Date(dashboard.exam.start_time_utc).toLocaleString()} &rarr;{' '}
-                {new Date(dashboard.exam.end_time_utc).toLocaleString()}
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleExtendTime(5)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 border border-slate-300 hover:bg-slate-100 text-xs font-medium rounded-sm cursor-pointer"
+                  title="Extend global end time by 5 minutes"
+                >
+                  <Clock className="w-3.5 h-3.5" />
+                  +5m Class
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void loadExamDashboard(token, dashboard.exam.id)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-300 hover:bg-slate-100 text-xs font-medium rounded-sm cursor-pointer"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Refresh
+                </button>
+                <a
+                  href={`${API_BASE}/api/examiner/exams/${dashboard.exam.id}/export-scripts?token=${encodeURIComponent(
+                    token
+                  )}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-300 hover:bg-slate-100 text-xs font-medium rounded-sm"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  All Scripts (PDF/Print)
+                </a>
+                <a
+                  href={`${API_BASE}/api/examiner/exams/${dashboard.exam.id}/export-csv?token=${encodeURIComponent(
+                    token
+                  )}`}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium rounded-sm"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                  Export Gradebook (.csv)
+                </a>
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => void loadExamDashboard(token, dashboard.exam.id)}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-300 hover:bg-slate-100 text-xs font-medium rounded-sm cursor-pointer"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-                Refresh
-              </button>
-              <a
-                href={`${API_BASE}/api/examiner/exams/${dashboard.exam.id}/export-scripts?token=${token}`}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-300 hover:bg-slate-100 text-xs font-medium rounded-sm"
-              >
-                <Printer className="w-3.5 h-3.5" />
-                Print / Save All Scripts (PDF)
-              </a>
-              <a
-                href={`${API_BASE}/api/examiner/exams/${dashboard.exam.id}/export-csv?token=${token}`}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-medium rounded-sm"
-              >
-                <FileSpreadsheet className="w-3.5 h-3.5" />
-                Export Gradebook (.csv)
-              </a>
+            {/* Live Whiteboard Classroom PIN Strip */}
+            <div className="pt-2.5 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="flex items-center gap-2">
+                <KeyRound className="w-4 h-4 text-slate-700" />
+                <span className="font-semibold text-slate-800">
+                  Live Whiteboard Classroom PIN (Anti-Remote Login):
+                </span>
+                {dashboard.exam.room_pin ? (
+                  <span className="px-2.5 py-0.5 bg-amber-100 border border-amber-400 text-amber-950 font-mono font-bold text-sm rounded-sm tracking-widest">
+                    {dashboard.exam.room_pin}
+                  </span>
+                ) : (
+                  <span className="text-slate-500">Disabled (Quiz Code only)</span>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void handleRoomPinAction('generate')}
+                  className="px-2.5 py-1 bg-slate-800 hover:bg-slate-700 text-white font-medium rounded-sm cursor-pointer"
+                >
+                  {dashboard.exam.room_pin ? 'Rotate 4-Digit PIN' : 'Activate 4-Digit Whiteboard PIN'}
+                </button>
+                {dashboard.exam.room_pin && (
+                  <button
+                    type="button"
+                    onClick={() => void handleRoomPinAction('clear')}
+                    className="px-2.5 py-1 border border-slate-300 hover:bg-slate-100 text-slate-700 rounded-sm cursor-pointer"
+                  >
+                    Disable PIN
+                  </button>
+                )}
+              </div>
             </div>
           </div>
 
@@ -683,7 +817,7 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                   : 'border-transparent text-slate-600'
               }`}
             >
-              Tamper-Evident Audit Log ({dashboard.auditLogs.length})
+              Cryptographic Audit Chain ({dashboard.auditLogs.length})
             </button>
             <button
               type="button"
@@ -694,7 +828,7 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                   : 'border-transparent text-slate-600'
               }`}
             >
-              SEB &amp; Exam Settings
+              SEB Generator &amp; Exam Settings
             </button>
           </div>
 
@@ -707,7 +841,15 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                   <div className="bg-white border border-slate-300 rounded-md p-8 text-center text-sm text-slate-600">
                     <Users className="w-8 h-8 text-slate-400 mx-auto mb-2" />
                     No students have logged in yet. Share Quiz Code{' '}
-                    <strong className="font-mono">{dashboard.exam.quiz_code}</strong> with the class.
+                    <strong className="font-mono">{dashboard.exam.quiz_code}</strong>
+                    {dashboard.exam.room_pin ? (
+                      <>
+                        {' '}
+                        and Whiteboard PIN{' '}
+                        <strong className="font-mono">{dashboard.exam.room_pin}</strong>
+                      </>
+                    ) : null}{' '}
+                    with the class.
                   </div>
                 ) : (
                   dashboard.attempts.map((a) => {
@@ -756,27 +898,37 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                               {a.student_name}
                             </span>
                           </div>
-                          <span
-                            className={`text-[11px] font-mono px-2 py-0.5 rounded-sm font-semibold ${
-                              a.status === 'BREAK_REQUESTED' ||
-                              a.status === 'REENTRY_PENDING' ||
-                              (a.status === 'SWITCHED_TO_PAPER' && a.paper_return_requested)
-                                ? 'bg-amber-500 text-slate-950'
-                                : a.status === 'ON_BREAK'
-                                ? 'bg-blue-600 text-white'
-                                : a.status === 'SUBMITTED'
-                                ? 'bg-emerald-700 text-white'
-                                : a.status === 'SWITCHED_TO_PAPER'
-                                ? 'bg-purple-700 text-white'
-                                : isSelected
-                                ? 'bg-slate-700 text-slate-100'
-                                : 'bg-slate-200 text-slate-800'
-                            }`}
-                          >
-                            {a.status === 'SWITCHED_TO_PAPER' && a.paper_return_requested
-                              ? 'PAPER → PC REQ'
-                              : a.status}
-                          </span>
+                          <div className="flex items-center gap-1.5">
+                            {(a.security_flags || 0) > 0 && (
+                              <span
+                                className="text-[10px] font-mono px-1.5 py-0.5 rounded-sm bg-red-600 text-white font-bold"
+                                title="Security alerts recorded (focus loss, clipboard block, or burst)"
+                              >
+                                ! {a.security_flags}
+                              </span>
+                            )}
+                            <span
+                              className={`text-[11px] font-mono px-2 py-0.5 rounded-sm font-semibold ${
+                                a.status === 'BREAK_REQUESTED' ||
+                                a.status === 'REENTRY_PENDING' ||
+                                (a.status === 'SWITCHED_TO_PAPER' && a.paper_return_requested)
+                                  ? 'bg-amber-500 text-slate-950'
+                                  : a.status === 'ON_BREAK'
+                                  ? 'bg-blue-600 text-white'
+                                  : a.status === 'SUBMITTED'
+                                  ? 'bg-emerald-700 text-white'
+                                  : a.status === 'SWITCHED_TO_PAPER'
+                                  ? 'bg-purple-700 text-white'
+                                  : isSelected
+                                  ? 'bg-slate-700 text-slate-100'
+                                  : 'bg-slate-200 text-slate-800'
+                              }`}
+                            >
+                              {a.status === 'SWITCHED_TO_PAPER' && a.paper_return_requested
+                                ? 'PAPER → PC REQ'
+                                : a.status}
+                            </span>
+                          </div>
                         </div>
 
                         <div
@@ -785,13 +937,13 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                           }`}
                         >
                           <span>
-                            Answered: {studentAnswers.length}/{dashboard.questions.length}
+                            Answered: {studentAnswers.length}/{dashboard.questions.length} &bull; IP:{' '}
+                            <span className="font-mono">{a.client_ip || 'local'}</span>
                           </span>
                           <span className="font-mono">
                             {a.status === 'SUBMITTED'
                               ? 'Done'
-                              : `Time left: ${formatCountdown(liveRemaining)}`}
-                            {a.total_paused_seconds > 0 ? ` (Paused ${a.total_paused_seconds}s)` : ''}
+                              : `Left: ${formatCountdown(liveRemaining)}`}
                           </span>
                         </div>
                       </div>
@@ -804,7 +956,6 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
               <div className="lg:col-span-7">
                 {selectedAttempt ? (
                   <div className="bg-white border border-slate-300 rounded-md p-5 space-y-5">
-                    {/* Student Header & Live Controls */}
                     <div className="border-b border-slate-200 pb-4 space-y-3">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div>
@@ -820,18 +971,48 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                             >
                               {selectedAttempt.is_online ? 'Online (Live Sync)' : 'Offline'}
                             </strong>{' '}
-                            &bull; Status: <strong>{selectedAttempt.status}</strong>
+                            &bull; IP: <code className="font-mono">{selectedAttempt.client_ip}</code>{' '}
+                            &bull; Security Flags:{' '}
+                            <strong
+                              className={
+                                (selectedAttempt.security_flags || 0) > 0
+                                  ? 'text-red-700'
+                                  : 'text-slate-700'
+                              }
+                            >
+                              {selectedAttempt.security_flags || 0}
+                            </strong>
                             {selectedAttempt.paper_verification_code
                               ? ` • Paper Code: ${selectedAttempt.paper_verification_code}`
                               : ''}
                           </div>
                         </div>
 
-                        {gradeSavedMsg && (
-                          <span className="text-xs text-emerald-700 font-semibold flex items-center gap-1">
-                            <CheckCircle className="w-3.5 h-3.5" /> {gradeSavedMsg}
-                          </span>
-                        )}
+                        <div className="flex items-center gap-2">
+                          {gradeSavedMsg && (
+                            <span className="text-xs text-emerald-700 font-semibold flex items-center gap-1">
+                              <CheckCircle className="w-3.5 h-3.5" /> {gradeSavedMsg}
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void handleExtendTime(5, selectedAttempt.id)}
+                            className="px-2.5 py-1 border border-slate-300 hover:bg-slate-100 text-xs font-medium rounded-sm cursor-pointer"
+                          >
+                            +5m Student
+                          </button>
+                          <a
+                            href={`${API_BASE}/api/examiner/exams/${dashboard.exam.id}/export-scripts?attemptId=${encodeURIComponent(
+                              selectedAttempt.id
+                            )}&token=${encodeURIComponent(token)}`}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 border border-slate-300 hover:bg-slate-100 text-xs font-medium rounded-sm"
+                          >
+                            <Printer className="w-3.5 h-3.5" />
+                            Print Script
+                          </a>
+                        </div>
                       </div>
 
                       {/* Examiner Break / Re-Entry / Paper Action Toolbar */}
@@ -1010,7 +1191,6 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                               </div>
                             )}
 
-                            {/* Inline Grading Row */}
                             <div className="flex flex-wrap items-center gap-2 pt-1">
                               <input
                                 type="number"
@@ -1061,81 +1241,214 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
             </div>
           )}
 
-          {/* SUB-TAB 2: Audit Log */}
+          {/* SUB-TAB 2: Cryptographic SHA-256 Hash-Chained Audit Log */}
           {activeSubTab === 'audit' && (
-            <div className="bg-white border border-slate-300 rounded-md overflow-hidden">
-              <table className="w-full text-left text-xs border-collapse">
-                <thead>
-                  <tr className="bg-slate-100 border-b border-slate-300 text-slate-800">
-                    <th className="p-3 font-semibold">Server Time (UTC)</th>
-                    <th className="p-3 font-semibold">Student ID</th>
-                    <th className="p-3 font-semibold">Event Type</th>
-                    <th className="p-3 font-semibold">Details</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {dashboard.auditLogs.map((log) => (
-                    <tr key={log.id} className="border-b border-slate-200 hover:bg-slate-50">
-                      <td className="p-2.5 font-mono text-slate-600">{log.created_at_utc}</td>
-                      <td className="p-2.5 font-mono font-semibold">{log.student_id || 'SYSTEM'}</td>
-                      <td className="p-2.5 font-mono font-semibold text-slate-900">
-                        {log.event_type}
-                      </td>
-                      <td className="p-2.5 text-slate-700">{log.details}</td>
+            <div className="space-y-3">
+              <div className="bg-white border border-slate-300 rounded-md p-3.5 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-center gap-2 text-xs">
+                  {dashboard.auditVerification?.valid !== false ? (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-emerald-50 border border-emerald-400 text-emerald-900 font-semibold rounded-sm">
+                      <ShieldCheck className="w-4 h-4 text-emerald-700" />
+                      SHA-256 Hash Chain Verified ({dashboard.auditVerification?.checkedCount ?? dashboard.auditLogs.length}{' '}
+                      linked events)
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-red-50 border border-red-400 text-red-900 font-semibold rounded-sm">
+                      <ShieldAlert className="w-4 h-4 text-red-700" />
+                      Chain Mismatch at ID #{dashboard.auditVerification.brokenAtId}
+                    </span>
+                  )}
+
+                  <select
+                    value={auditStudentFilter}
+                    onChange={(e) => setAuditStudentFilter(e.target.value)}
+                    className="px-2.5 py-1 border border-slate-300 rounded-sm bg-white"
+                  >
+                    <option value="ALL">All Students &amp; System</option>
+                    <option value="SYSTEM">SYSTEM Only</option>
+                    {dashboard.attempts.map((a) => (
+                      <option key={a.id} value={a.student_id}>
+                        {a.student_id} ({a.student_name})
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
+                    value={auditCategoryFilter}
+                    onChange={(e) =>
+                      setAuditCategoryFilter(
+                        e.target.value as 'ALL' | 'SECURITY' | 'BREAK_PAPER' | 'SESSION'
+                      )
+                    }
+                    className="px-2.5 py-1 border border-slate-300 rounded-sm bg-white"
+                  >
+                    <option value="ALL">All Event Categories</option>
+                    <option value="SECURITY">Security Flags, Focus &amp; Clipboard</option>
+                    <option value="BREAK_PAPER">Breaks &amp; Paper Switches</option>
+                    <option value="SESSION">Logins, Re-Entries &amp; Submissions</option>
+                  </select>
+                </div>
+
+                <a
+                  href={`${API_BASE}/api/examiner/exams/${dashboard.exam.id}/export-audit-csv?token=${encodeURIComponent(
+                    token
+                  )}`}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 text-white text-xs font-medium rounded-sm"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Export Audit Chain (.csv)
+                </a>
+              </div>
+
+              <div className="bg-white border border-slate-300 rounded-md overflow-x-auto">
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead>
+                    <tr className="bg-slate-100 border-b border-slate-300 text-slate-800">
+                      <th className="p-3 font-semibold">Server Time (UTC)</th>
+                      <th className="p-3 font-semibold">Student ID</th>
+                      <th className="p-3 font-semibold">Event Type</th>
+                      <th className="p-3 font-semibold">Details</th>
+                      <th className="p-3 font-semibold">SHA-256 Chain Hash</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {filteredAuditLogs.map((log) => (
+                      <tr key={log.id} className="border-b border-slate-200 hover:bg-slate-50">
+                        <td className="p-2.5 font-mono text-slate-600 whitespace-nowrap">
+                          {log.created_at_utc}
+                        </td>
+                        <td className="p-2.5 font-mono font-semibold">
+                          {log.student_id || 'SYSTEM'}
+                        </td>
+                        <td className="p-2.5 font-mono font-semibold text-slate-900">
+                          {log.event_type}
+                        </td>
+                        <td className="p-2.5 text-slate-700">{log.details}</td>
+                        <td
+                          className="p-2.5 font-mono text-[11px] text-slate-500"
+                          title={log.entry_hash || ''}
+                        >
+                          {log.entry_hash ? `${log.entry_hash.slice(0, 12)}...` : '—'}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
             </div>
           )}
 
-          {/* SUB-TAB 3: SEB Lockdown Settings */}
+          {/* SUB-TAB 3: SEB Generator & Exam Security Settings */}
           {activeSubTab === 'settings' && (
-            <div className="bg-white border border-slate-300 rounded-md p-6 max-w-2xl space-y-4">
-              <h3 className="text-base font-bold text-slate-900">
-                Safe Exam Browser (SEB) Anti-Bypass Enforcement
-              </h3>
-              <p className="text-sm text-slate-600">
-                When enabled, students cannot open this exam in Chrome, Safari, or Edge. The server
-                verifies the cryptographic <code>X-SafeExamBrowser-ConfigKeyHash</code> header sent by
-                Safe Exam Browser on Windows and macOS.
-              </p>
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+              <div className="bg-white border border-slate-300 rounded-md p-6 space-y-4">
+                <h3 className="text-base font-bold text-slate-900">
+                  1-Click Safe Exam Browser (<code>.seb</code>) Lockdown File
+                </h3>
+                <p className="text-sm text-slate-600">
+                  Generate a cross-platform <code>.seb</code> file (compatible with both{' '}
+                  <strong>Windows and macOS</strong>) pre-configured with fullscreen kiosk mode,
+                  no-close window, anti-VM, anti-screen-share, single-monitor enforcement, private
+                  clipboard, disabled voice/AI assistants, and your server's Quit URL.
+                </p>
 
-              <label className="flex items-center gap-2 text-sm font-medium text-slate-900 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={dashboard.exam.seb_required}
-                  onChange={(e) =>
-                    void handleToggleSeb(
-                      e.target.checked,
-                      dashboard.exam.seb_config_key_hash || null
-                    )
-                  }
-                />
-                <span>Require Safe Exam Browser (block standard web browsers)</span>
-              </label>
+                <div className="flex flex-wrap gap-2">
+                  <a
+                    href={`${API_BASE}/api/examiner/exams/${dashboard.exam.id}/seb-config?applyHash=1&origin=${encodeURIComponent(
+                      window.location.origin
+                    )}&token=${encodeURIComponent(token)}`}
+                    onClick={() => {
+                      setTimeout(() => void loadExamDashboard(token, dashboard.exam.id), 1000);
+                    }}
+                    className="inline-flex items-center gap-2 px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-sm"
+                  >
+                    <Download className="w-4 h-4" />
+                    Generate &amp; Download {dashboard.exam.quiz_code}_lockdown.seb
+                  </a>
+                </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-700 mb-1">
-                  Expected SEB ConfigKeyHash (Optional — leave blank to verify SEB client header/agent)
-                </label>
-                <div className="flex gap-2">
+                <hr className="border-slate-200" />
+
+                <label className="flex items-center gap-2 text-sm font-medium text-slate-900 cursor-pointer">
                   <input
-                    type="text"
-                    defaultValue={dashboard.exam.seb_config_key_hash || ''}
-                    id="seb-hash-input"
-                    placeholder="64-character SHA-256 ConfigKeyHash from SEB Config Tool"
-                    className="flex-1 px-3 py-2 border border-slate-300 rounded-sm text-xs font-mono"
+                    type="checkbox"
+                    checked={dashboard.exam.seb_required}
+                    onChange={(e) =>
+                      void handleSaveSettings({
+                        seb_required: e.target.checked,
+                        seb_config_key_hash: dashboard.exam.seb_config_key_hash || null,
+                      })
+                    }
                   />
+                  <span>Require Safe Exam Browser (block Chrome, Safari, Edge)</span>
+                </label>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Expected SEB ConfigKeyHash (Auto-filled on Generate, or paste from SEB Config Tool)
+                  </label>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      key={dashboard.exam.seb_config_key_hash || 'empty'}
+                      defaultValue={dashboard.exam.seb_config_key_hash || ''}
+                      id="seb-hash-input"
+                      placeholder="64-character SHA-256 ConfigKeyHash (or leave blank for SEB agent check)"
+                      className="flex-1 px-3 py-2 border border-slate-300 rounded-sm text-xs font-mono"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const el = document.getElementById('seb-hash-input') as HTMLInputElement | null;
+                        void handleSaveSettings({
+                          seb_required: dashboard.exam.seb_required,
+                          seb_config_key_hash: el?.value || null,
+                        });
+                      }}
+                      className="px-4 py-2 bg-slate-900 text-white text-xs font-semibold rounded-sm cursor-pointer"
+                    >
+                      Save Hash
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div className="bg-white border border-slate-300 rounded-md p-6 space-y-4 flex flex-col justify-between">
+                <div className="space-y-4">
+                  <h3 className="text-base font-bold text-slate-900">
+                    Randomization &amp; Examination Lifecycle
+                  </h3>
+                  <label className="flex items-center gap-2 text-sm font-medium text-slate-900 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(dashboard.exam.shuffle_questions)}
+                      onChange={(e) =>
+                        void handleSaveSettings({ shuffle_questions: e.target.checked })
+                      }
+                    />
+                    <span>
+                      Shuffle both question order and multiple-choice option order per student
+                    </span>
+                  </label>
+                  <p className="text-xs text-slate-600">
+                    Each student receives a deterministic personal question/option ordering so
+                    neighbors cannot copy option letters across screens, while MCQ auto-grading still
+                    matches exact answers accurately.
+                  </p>
+                </div>
+
+                <div className="pt-4 border-t border-slate-200">
+                  <div className="text-xs font-semibold text-red-800 mb-1">Danger Zone</div>
+                  <p className="text-xs text-slate-600 mb-3">
+                    Remove synthetic or practice exams before conducting your official examination.
+                  </p>
                   <button
                     type="button"
-                    onClick={() => {
-                      const el = document.getElementById('seb-hash-input') as HTMLInputElement | null;
-                      void handleToggleSeb(dashboard.exam.seb_required, el?.value || null);
-                    }}
-                    className="px-4 py-2 bg-slate-900 text-white text-xs font-semibold rounded-sm cursor-pointer"
+                    onClick={() => void handleDeleteExam()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 border border-red-400 text-red-800 hover:bg-red-50 text-xs font-semibold rounded-sm cursor-pointer"
                   >
-                    Save Hash
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Delete This Examination
                   </button>
                 </div>
               </div>
@@ -1143,10 +1456,13 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
           )}
         </div>
       ) : (
-        <div className="p-10 text-center text-sm text-slate-500">Loading examination data...</div>
+        <div className="p-10 text-center text-sm text-slate-500">
+          No examination selected. Click <strong>New Exam / Upload Questions</strong> above to create
+          one.
+        </div>
       )}
 
-      {/* Create New Exam Modal (Supports All 3 Question Upload Options) */}
+      {/* Create New Exam Modal */}
       {showCreateModal && (
         <div className="fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50 overflow-y-auto">
           <div className="bg-white border border-slate-300 rounded-md max-w-3xl w-full p-6 my-8 max-h-[90vh] overflow-y-auto">
@@ -1238,7 +1554,6 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                 </div>
               </div>
 
-              {/* 3 Question Upload Mode Switcher */}
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1.5">
                   Choose Question Upload Method
@@ -1267,7 +1582,6 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                 </div>
               </div>
 
-              {/* Upload Option 2: Word / CSV File Picker */}
               {uploadMethod === 'DOCX_CSV' && (
                 <div className="p-4 bg-slate-50 border border-dashed border-slate-400 rounded-sm">
                   <div className="flex items-center gap-2 text-xs font-semibold text-slate-800 mb-1">
@@ -1288,7 +1602,6 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                 </div>
               )}
 
-              {/* Upload Option 3: Split-Screen PDF Picker */}
               {uploadMethod === 'PDF_SPLIT' ? (
                 <div className="p-4 bg-slate-50 border border-slate-300 rounded-sm space-y-3">
                   <div>
@@ -1322,7 +1635,6 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                   </div>
                 </div>
               ) : (
-                /* Editable Question List (Shared by Builder & Word/CSV Import Preview) */
                 <div className="space-y-3">
                   <div className="flex justify-between items-center">
                     <span className="text-xs font-semibold text-slate-700">
@@ -1463,7 +1775,6 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                 </div>
               )}
 
-              {/* Optional Security & Roster Controls */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-slate-200">
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
@@ -1484,7 +1795,7 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                       checked={newShuffle}
                       onChange={(e) => setNewShuffle(e.target.checked)}
                     />
-                    <span>Shuffle question order per student (anti-glancing)</span>
+                    <span>Shuffle question &amp; MCQ option order per student</span>
                   </label>
                   <label className="flex items-center gap-2 cursor-pointer">
                     <input

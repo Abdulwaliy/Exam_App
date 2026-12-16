@@ -10,6 +10,7 @@ import { Server as SocketIOServer } from 'socket.io';
 import {
   createExamWithQuestions,
   db,
+  deleteExamById,
   getAllExams,
   getAnswersForAttempt,
   getAttemptByExamAndStudent,
@@ -20,12 +21,24 @@ import {
   getExamByQuizCode,
   getGradesForAttempt,
   getQuestionsForExam,
+  incrementSecurityFlags,
   initDatabase,
   logAuditEvent,
   upsertAnswer,
   upsertGrade,
+  verifyAuditChainForExam,
 } from './db.js';
 import { parseQuestionsFromCsv, parseQuestionsFromDocx, parseQuestionsFromPlainText } from './parsers.js';
+import { generateSebConfigXml } from './seb.js';
+import {
+  checkRateLimit,
+  countWords,
+  createExaminerToken,
+  getClientIp,
+  securityHeadersMiddleware,
+  verifyExaminerToken,
+  verifyOfflineSignature,
+} from './security.js';
 import {
   generatePaperVerificationCode,
   getEffectiveEndTimeMs,
@@ -34,7 +47,7 @@ import {
   isExamUnlocked,
   nowUtcIso,
 } from './time.js';
-import type { AttemptRow, ExamRow, QuestionRow } from './types.js';
+import type { AnswerRow, AttemptRow, AuditLogRow, ExamRow, QuestionRow } from './types.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const uploadsDir = path.resolve(__dirname, '..', 'uploads');
@@ -43,11 +56,9 @@ fs.mkdirSync(uploadsDir, { recursive: true });
 initDatabase();
 
 const EXAMINER_PASSCODE = process.env.EXAMINER_PASSCODE || 'examiner2027';
-const validExaminerTokens = new Set<string>();
 const pendingReentryTokens = new Map<string, string>(); // attemptId -> pendingToken
 const activeSocketToAttempt = new Map<string, string>(); // socket.id -> attemptId
 
-// Track which exams have already broadcast their unlock event
 const unlockedExams = new Set<string>();
 for (const exam of getAllExams()) {
   if (isExamUnlocked(exam)) {
@@ -56,6 +67,7 @@ for (const exam of getAllExams()) {
 }
 
 const app = express();
+app.use(securityHeadersMiddleware);
 app.use(cors());
 app.use(express.json({ limit: '5mb' }));
 app.use('/uploads', express.static(uploadsDir));
@@ -82,7 +94,7 @@ const io = new SocketIOServer(server, {
 });
 
 // ---------------------------------------------------------------------------
-// Helpers: Serialization, SEB Verification & Auth
+// Helpers: Serialization, Option Shuffling, SEB Verification & Auth
 // ---------------------------------------------------------------------------
 
 function enrichAttempt(exam: ExamRow, attempt: AttemptRow, nowMs = Date.now()) {
@@ -100,18 +112,29 @@ function enrichAttempt(exam: ExamRow, attempt: AttemptRow, nowMs = Date.now()) {
 }
 
 function sanitizeQuestionsForStudent(exam: ExamRow, attempt: AttemptRow, questions: QuestionRow[]) {
-  const mapped = questions.map((q) => ({
-    id: q.id,
-    exam_id: q.exam_id,
-    order_index: q.order_index,
-    prompt: q.prompt,
-    question_type: q.question_type,
-    options: JSON.parse(q.options_json || '[]') as string[],
-    marks: q.marks,
-  }));
+  const mapped = questions.map((q) => {
+    const rawOptions = JSON.parse(q.options_json || '[]') as string[];
+    let options = rawOptions;
+    // Per-student deterministic MCQ option shuffling when shuffle_questions is enabled
+    if (exam.shuffle_questions === 1 && rawOptions.length > 1) {
+      options = [...rawOptions].sort((optA, optB) => {
+        const ha = crypto.createHash('md5').update(`${attempt.id}:${q.id}:${optA}`).digest('hex');
+        const hb = crypto.createHash('md5').update(`${attempt.id}:${q.id}:${optB}`).digest('hex');
+        return ha.localeCompare(hb);
+      });
+    }
+    return {
+      id: q.id,
+      exam_id: q.exam_id,
+      order_index: q.order_index,
+      prompt: q.prompt,
+      question_type: q.question_type,
+      options,
+      marks: q.marks,
+    };
+  });
 
   if (exam.shuffle_questions === 1) {
-    // Deterministic per-student shuffle using attempt.id seed
     return [...mapped].sort((a, b) => {
       const ha = crypto.createHash('md5').update(`${attempt.id}:${a.id}`).digest('hex');
       const hb = crypto.createHash('md5').update(`${attempt.id}:${b.id}`).digest('hex');
@@ -121,15 +144,20 @@ function sanitizeQuestionsForStudent(exam: ExamRow, attempt: AttemptRow, questio
   return mapped;
 }
 
-function verifySebRequest(req: Request, exam: ExamRow): { ok: boolean; reason?: string } {
+function verifySebHeaders(params: {
+  exam: ExamRow;
+  configKeyHeader?: string;
+  userAgent?: string;
+  fullUrl?: string;
+}): { ok: boolean; reason?: string } {
+  const { exam } = params;
   if (exam.seb_required !== 1) return { ok: true };
 
-  const headerConfigHash = (req.header('x-safeexambrowser-configkeyhash') || '').trim().toLowerCase();
-  const userAgent = req.header('user-agent') || '';
+  const headerConfigHash = (params.configKeyHeader || '').trim().toLowerCase();
+  const userAgent = params.userAgent || '';
   const expected = (exam.seb_config_key_hash || '').trim().toLowerCase();
 
   if (!expected) {
-    // If SEB is required without a specific hash pasted yet, enforce SEB User-Agent
     if (!userAgent.includes('SEB')) {
       return {
         ok: false,
@@ -146,11 +174,15 @@ function verifySebRequest(req: Request, exam: ExamRow): { ok: boolean; reason?: 
     };
   }
 
-  // Support both direct ConfigKeyHash match and SEB's URL-salted SHA256(fullUrl + expectedHash)
-  const fullUrl = `${req.protocol}://${req.get('host')}${req.originalUrl}`;
-  const saltedHash = crypto.createHash('sha256').update(fullUrl + expected).digest('hex').toLowerCase();
+  const saltedHash = params.fullUrl
+    ? crypto
+        .createHash('sha256')
+        .update(params.fullUrl + expected)
+        .digest('hex')
+        .toLowerCase()
+    : '';
 
-  if (headerConfigHash !== expected && headerConfigHash !== saltedHash) {
+  if (headerConfigHash !== expected && (!saltedHash || headerConfigHash !== saltedHash)) {
     return {
       ok: false,
       reason: 'Invalid Safe Exam Browser configuration key. Ensure you are using the unmodified .seb file.',
@@ -159,10 +191,20 @@ function verifySebRequest(req: Request, exam: ExamRow): { ok: boolean; reason?: 
   return { ok: true };
 }
 
+function verifySebRequest(req: Request, exam: ExamRow): { ok: boolean; reason?: string } {
+  const fullUrl = `${req.protocol}://${req.get('host')}${req.originalUrl}`;
+  return verifySebHeaders({
+    exam,
+    configKeyHeader: req.header('x-safeexambrowser-configkeyhash'),
+    userAgent: req.header('user-agent'),
+    fullUrl,
+  });
+}
+
 function requireExaminer(req: Request, res: Response, next: NextFunction): void {
   const token = req.header('x-examiner-token') || (req.query.token as string | undefined) || '';
-  if (!token || !validExaminerTokens.has(token)) {
-    res.status(401).json({ error: 'Unauthorized examiner session.' });
+  if (!verifyExaminerToken(token)) {
+    res.status(401).json({ error: 'Unauthorized or expired examiner session.' });
     return;
   }
   next();
@@ -183,6 +225,10 @@ function autoGradeMcqIfApplicable(examId: string, attemptId: string, questionId:
   });
 }
 
+function emitAuditEntry(examId: string, row: AuditLogRow): void {
+  io.to(`examiner:exam:${examId}`).emit('dashboard:audit_added', row);
+}
+
 function broadcastAttemptUpdate(exam: ExamRow, attemptId: string): void {
   const updated = getAttemptById(attemptId);
   if (!updated) return;
@@ -200,6 +246,122 @@ function broadcastAttemptUpdate(exam: ExamRow, attemptId: string): void {
     exam_id: exam.id,
     server_time_utc: nowUtcIso(),
   });
+}
+
+/**
+ * Central validated answer processor:
+ * - Verifies optional SHA-256 client integrity signature (detects tampered IndexedDB entries)
+ * - Enforces strict offline grace window (post-deadline sync only allowed if server observed student offline prior to deadline)
+ * - Detects suspicious typing bursts (>= 80 new words in < 4 seconds)
+ */
+function processStudentAnswerUpdate(params: {
+  exam: ExamRow;
+  attempt: AttemptRow;
+  update: {
+    questionId: string;
+    answerText: string;
+    clientUpdatedAt: string;
+    revision: number;
+    signature?: string;
+  };
+  nowMs: number;
+}): { ok: boolean; saved?: AnswerRow; error?: string } {
+  const { exam, attempt, update, nowMs } = params;
+
+  // 1. Verify cryptographic offline integrity signature if supplied
+  if (
+    !verifyOfflineSignature({
+      attemptId: attempt.id,
+      questionId: update.questionId,
+      revision: update.revision || 1,
+      clientUpdatedAt: update.clientUpdatedAt,
+      answerText: update.answerText,
+      sessionToken: attempt.session_token,
+      signature: update.signature,
+    })
+  ) {
+    incrementSecurityFlags(attempt.id);
+    const audit = logAuditEvent({
+      examId: exam.id,
+      attemptId: attempt.id,
+      studentId: attempt.student_id,
+      eventType: 'TAMPERED_PAYLOAD_REJECTED',
+      details: `Rejected answer update for question ${update.questionId}: integrity signature mismatch.`,
+    });
+    emitAuditEntry(exam.id, audit);
+    broadcastAttemptUpdate(exam, attempt.id);
+    return { ok: false, error: 'Answer integrity signature verification failed.' };
+  }
+
+  // 2. Enforce authoritative deadline & strict offline grace rule
+  const effectiveEndMs = getEffectiveEndTimeMs(exam, attempt, nowMs);
+  if (nowMs > effectiveEndMs) {
+    const wentOfflineMs = attempt.went_offline_at_utc ? Date.parse(attempt.went_offline_at_utc) : null;
+    const clientWriteMs = Date.parse(update.clientUpdatedAt);
+    const eligibleForOfflineRecovery =
+      wentOfflineMs !== null &&
+      wentOfflineMs <= effectiveEndMs &&
+      !Number.isNaN(clientWriteMs) &&
+      clientWriteMs <= effectiveEndMs + 5000 &&
+      nowMs <= effectiveEndMs + 30 * 60 * 1000;
+
+    if (!eligibleForOfflineRecovery) {
+      return { ok: false, error: 'Exam submission deadline has passed.' };
+    }
+  }
+
+  // 3. Respect paper-switch freeze timestamp
+  if (
+    attempt.status === 'SWITCHED_TO_PAPER' &&
+    attempt.paper_switched_at_utc &&
+    Date.parse(update.clientUpdatedAt) > Date.parse(attempt.paper_switched_at_utc) + 5000
+  ) {
+    return { ok: false, error: 'Digital attempt is frozen while switched to paper.' };
+  }
+
+  // 4. Typing-burst anomaly check (>= 80 words added in < 4 seconds)
+  const previous = db
+    .prepare(`SELECT * FROM answers WHERE attempt_id = ? AND question_id = ?`)
+    .get(attempt.id, update.questionId) as AnswerRow | undefined;
+
+  const prevWords = previous ? countWords(previous.answer_text) : 0;
+  const nextWords = countWords(update.answerText);
+  const wordDelta = nextWords - prevWords;
+  const elapsedSec = previous
+    ? Math.max(0.1, (nowMs - Date.parse(previous.server_updated_at)) / 1000)
+    : 0.5;
+
+  if (wordDelta >= 80 && elapsedSec < 4) {
+    incrementSecurityFlags(attempt.id);
+    const audit = logAuditEvent({
+      examId: exam.id,
+      attemptId: attempt.id,
+      studentId: attempt.student_id,
+      eventType: 'SUSPICIOUS_TEXT_BURST',
+      details: `Rapid text jump detected: +${wordDelta} words in ${elapsedSec.toFixed(1)}s on question ${update.questionId.slice(0, 8)}.`,
+    });
+    emitAuditEntry(exam.id, audit);
+    broadcastAttemptUpdate(exam, attempt.id);
+  }
+
+  // 5. Persist answer & auto-grade MCQ
+  const saved = upsertAnswer({
+    attemptId: attempt.id,
+    questionId: update.questionId,
+    answerText: update.answerText,
+    clientUpdatedAt: update.clientUpdatedAt,
+    revision: update.revision || 1,
+  });
+  autoGradeMcqIfApplicable(exam.id, attempt.id, update.questionId, update.answerText);
+
+  io.to(`examiner:exam:${exam.id}`).emit('dashboard:answer_updated', {
+    exam_id: exam.id,
+    attempt_id: attempt.id,
+    answer: saved,
+    server_time_utc: nowUtcIso(),
+  });
+
+  return { ok: true, saved };
 }
 
 // ---------------------------------------------------------------------------
@@ -226,13 +388,19 @@ app.get('/seb-quit', (_req, res) => {
 // ---------------------------------------------------------------------------
 
 app.post('/api/examiner/login', (req, res) => {
+  const ip = getClientIp(req);
+  const rl = checkRateLimit(`examiner_login:${ip}`, 10, 60_000);
+  if (!rl.allowed) {
+    res.status(429).json({ error: `Too many login attempts. Retry in ${rl.retryAfterSec}s.` });
+    return;
+  }
+
   const { passcode } = req.body as { passcode?: string };
   if (!passcode || passcode !== EXAMINER_PASSCODE) {
     res.status(401).json({ error: 'Invalid examiner passcode.' });
     return;
   }
-  const token = crypto.randomBytes(24).toString('hex');
-  validExaminerTokens.add(token);
+  const token = createExaminerToken();
   res.json({ token, server_time_utc: nowUtcIso() });
 });
 
@@ -292,7 +460,8 @@ app.get('/api/examiner/exams/:examId/dashboard', requireExaminer, (req, res) => 
     gradesByAttempt[a.id] = getGradesForAttempt(a.id);
   }
 
-  const auditLogs = getAuditLogsForExam(exam.id, 250);
+  const auditLogs = getAuditLogsForExam(exam.id, 300);
+  const auditVerification = verifyAuditChainForExam(exam.id);
 
   res.json({
     exam: {
@@ -307,6 +476,7 @@ app.get('/api/examiner/exams/:examId/dashboard', requireExaminer, (req, res) => 
     answersByAttempt,
     gradesByAttempt,
     auditLogs,
+    auditVerification,
     server_time_utc: nowUtcIso(),
   });
 });
@@ -355,6 +525,7 @@ app.post('/api/examiner/exams', requireExaminer, (req, res) => {
       shuffle_questions?: boolean;
       seb_required?: boolean;
       seb_config_key_hash?: string | null;
+      room_pin?: string | null;
       questions?: Array<{
         prompt: string;
         question_type: 'ESSAY' | 'SHORT_ANSWER' | 'MCQ';
@@ -408,6 +579,7 @@ app.post('/api/examiner/exams', requireExaminer, (req, res) => {
       shuffle_questions: Boolean(body.shuffle_questions),
       seb_required: Boolean(body.seb_required),
       seb_config_key_hash: body.seb_config_key_hash ?? null,
+      room_pin: body.room_pin ?? null,
       questions: finalQuestions,
     });
 
@@ -428,26 +600,30 @@ app.patch('/api/examiner/exams/:examId/settings', requireExaminer, (req, res) =>
     return;
   }
 
-  const { seb_required, seb_config_key_hash, end_time_utc } = req.body as {
+  const { seb_required, seb_config_key_hash, end_time_utc, shuffle_questions } = req.body as {
     seb_required?: boolean;
     seb_config_key_hash?: string | null;
     end_time_utc?: string;
+    shuffle_questions?: boolean;
   };
 
   const nextSebReq = typeof seb_required === 'boolean' ? (seb_required ? 1 : 0) : exam.seb_required;
   const nextSebHash =
     seb_config_key_hash !== undefined ? seb_config_key_hash?.trim() || null : exam.seb_config_key_hash;
   const nextEndUtc = end_time_utc ? new Date(end_time_utc).toISOString() : exam.end_time_utc;
+  const nextShuffle =
+    typeof shuffle_questions === 'boolean' ? (shuffle_questions ? 1 : 0) : exam.shuffle_questions;
 
   db.prepare(
-    `UPDATE exams SET seb_required = ?, seb_config_key_hash = ?, end_time_utc = ? WHERE id = ?`
-  ).run(nextSebReq, nextSebHash, nextEndUtc, exam.id);
+    `UPDATE exams SET seb_required = ?, seb_config_key_hash = ?, end_time_utc = ?, shuffle_questions = ? WHERE id = ?`
+  ).run(nextSebReq, nextSebHash, nextEndUtc, nextShuffle, exam.id);
 
-  logAuditEvent({
+  const audit = logAuditEvent({
     examId: exam.id,
     eventType: 'EXAM_SETTINGS_UPDATED',
-    details: `SEB Required=${nextSebReq === 1}, EndTime=${nextEndUtc}`,
+    details: `SEB Required=${nextSebReq === 1}, Shuffle=${nextShuffle === 1}, EndTime=${nextEndUtc}`,
   });
+  emitAuditEntry(exam.id, audit);
 
   const updatedExam = getExamById(exam.id)!;
   for (const attempt of getAttemptsForExam(exam.id)) {
@@ -455,6 +631,190 @@ app.patch('/api/examiner/exams/:examId/settings', requireExaminer, (req, res) =>
   }
 
   res.json({ exam: updatedExam });
+});
+
+// Generate / Rotate / Clear Live Whiteboard Classroom PIN
+app.post('/api/examiner/exams/:examId/room-pin', requireExaminer, (req, res) => {
+  const exam = getExamById(req.params.examId);
+  if (!exam) {
+    res.status(404).json({ error: 'Exam not found.' });
+    return;
+  }
+
+  const { action, pin } = req.body as { action?: 'generate' | 'set' | 'clear'; pin?: string };
+  let nextPin: string | null = null;
+  if (action === 'generate') {
+    nextPin = String(crypto.randomInt(1000, 10000));
+  } else if (action === 'set' && pin?.trim()) {
+    nextPin = pin.trim().toUpperCase();
+  }
+
+  db.prepare(`UPDATE exams SET room_pin = ? WHERE id = ?`).run(nextPin, exam.id);
+  const audit = logAuditEvent({
+    examId: exam.id,
+    eventType: 'ROOM_PIN_UPDATED',
+    details: nextPin
+      ? `Whiteboard Classroom PIN activated/rotated (${nextPin}).`
+      : 'Whiteboard Classroom PIN cleared.',
+  });
+  emitAuditEntry(exam.id, audit);
+
+  res.json({ room_pin: nextPin });
+});
+
+// Live Time Extension (+minutes for whole class OR specific student)
+app.post('/api/examiner/exams/:examId/extend-time', requireExaminer, (req, res) => {
+  const exam = getExamById(req.params.examId);
+  if (!exam) {
+    res.status(404).json({ error: 'Exam not found.' });
+    return;
+  }
+
+  const { minutes, attemptId } = req.body as { minutes?: number; attemptId?: string };
+  const addSeconds = Math.round((Number(minutes) || 0) * 60);
+  if (addSeconds === 0) {
+    res.status(400).json({ error: 'Non-zero minutes value required.' });
+    return;
+  }
+
+  if (attemptId) {
+    const attempt = getAttemptById(attemptId);
+    if (!attempt || attempt.exam_id !== exam.id) {
+      res.status(404).json({ error: 'Student attempt not found.' });
+      return;
+    }
+    db.prepare(`UPDATE attempts SET bonus_seconds = MAX(0, bonus_seconds + ?) WHERE id = ?`).run(
+      addSeconds,
+      attempt.id
+    );
+    const audit = logAuditEvent({
+      examId: exam.id,
+      attemptId: attempt.id,
+      studentId: attempt.student_id,
+      eventType: 'STUDENT_TIME_EXTENDED',
+      details: `Examiner adjusted time for ${attempt.student_id} by ${minutes} minute(s).`,
+    });
+    emitAuditEntry(exam.id, audit);
+    broadcastAttemptUpdate(exam, attempt.id);
+    res.json({ ok: true });
+    return;
+  }
+
+  const nextEndIso = new Date(Date.parse(exam.end_time_utc) + addSeconds * 1000).toISOString();
+  db.prepare(`UPDATE exams SET end_time_utc = ? WHERE id = ?`).run(nextEndIso, exam.id);
+
+  const audit = logAuditEvent({
+    examId: exam.id,
+    eventType: 'CLASS_TIME_EXTENDED',
+    details: `Examiner adjusted global exam end time by ${minutes} minute(s) -> ${nextEndIso}.`,
+  });
+  emitAuditEntry(exam.id, audit);
+
+  const updatedExam = getExamById(exam.id)!;
+  for (const attempt of getAttemptsForExam(exam.id)) {
+    broadcastAttemptUpdate(updatedExam, attempt.id);
+  }
+  res.json({ ok: true, end_time_utc: nextEndIso });
+});
+
+// Delete Draft / Synthetic Exam
+app.delete('/api/examiner/exams/:examId', requireExaminer, (req, res) => {
+  const exam = getExamById(req.params.examId);
+  if (!exam) {
+    res.status(404).json({ error: 'Exam not found.' });
+    return;
+  }
+  deleteExamById(exam.id);
+  unlockedExams.delete(exam.id);
+  res.json({ ok: true });
+});
+
+// One-Click Safe Exam Browser (.seb) Configuration File Generator
+app.get('/api/examiner/exams/:examId/seb-config', requireExaminer, (req, res) => {
+  const exam = getExamById(req.params.examId);
+  if (!exam) {
+    res.status(404).json({ error: 'Exam not found.' });
+    return;
+  }
+
+  const origin =
+    (req.query.origin as string | undefined)?.replace(/\/+$/, '') ||
+    `${req.protocol}://${req.get('host')}`;
+  const startUrl = `${origin}/?quiz=${encodeURIComponent(exam.quiz_code)}`;
+  const quitUrl = `${origin}/seb-quit`;
+
+  const { xml, configKeyHash } = generateSebConfigXml({
+    startUrl,
+    quitUrl,
+    examTitle: exam.title,
+  });
+
+  if (req.query.applyHash === '1') {
+    db.prepare(`UPDATE exams SET seb_config_key_hash = ? WHERE id = ?`).run(configKeyHash, exam.id);
+    const audit = logAuditEvent({
+      examId: exam.id,
+      eventType: 'SEB_CONFIG_GENERATED',
+      details: `Generated .seb file and bound ConfigKeyHash (${configKeyHash.slice(0, 12)}...).`,
+    });
+    emitAuditEntry(exam.id, audit);
+  }
+
+  res.setHeader('Content-Type', 'application/seb');
+  res.setHeader('X-SEB-ConfigKeyHash', configKeyHash);
+  res.setHeader('Content-Disposition', `attachment; filename="${exam.quiz_code}_lockdown.seb"`);
+  res.send(xml);
+});
+
+// Cryptographic Audit Chain Verification & CSV Export
+app.get('/api/examiner/exams/:examId/verify-audit', requireExaminer, (req, res) => {
+  const exam = getExamById(req.params.examId);
+  if (!exam) {
+    res.status(404).json({ error: 'Exam not found.' });
+    return;
+  }
+  res.json(verifyAuditChainForExam(exam.id));
+});
+
+app.get('/api/examiner/exams/:examId/export-audit-csv', requireExaminer, (req, res) => {
+  const exam = getExamById(req.params.examId);
+  if (!exam) {
+    res.status(404).json({ error: 'Exam not found.' });
+    return;
+  }
+
+  const logs = getAuditLogsForExam(exam.id, 5000).reverse();
+  const escapeCsv = (val: string | number | null) => {
+    const str = val === null || val === undefined ? '' : String(val);
+    return `"${str.replace(/"/g, '""')}"`;
+  };
+
+  const header = [
+    'ID',
+    'Server Timestamp (UTC)',
+    'Student ID',
+    'Event Type',
+    'Details',
+    'Previous SHA-256 Hash',
+    'Entry SHA-256 Hash',
+  ];
+
+  const rows = logs.map((l) =>
+    [
+      l.id,
+      l.created_at_utc,
+      l.student_id || 'SYSTEM',
+      l.event_type,
+      l.details,
+      l.prev_hash,
+      l.entry_hash,
+    ]
+      .map(escapeCsv)
+      .join(',')
+  );
+
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${exam.quiz_code}_audit_chain.csv"`);
+  res.send([header.map(escapeCsv).join(','), ...rows].join('\r\n'));
 });
 
 app.post('/api/examiner/grades', requireExaminer, (req, res) => {
@@ -497,8 +857,11 @@ app.get('/api/examiner/exams/:examId/export-csv', requireExaminer, (req, res) =>
     'Student ID',
     'Student Name',
     'Status',
+    'Client IP',
+    'Security Flags',
     'Questions Answered',
     'Paused Seconds',
+    'Bonus Seconds',
     'Total Score',
     'Max Score',
     'Paper Switch Code',
@@ -518,8 +881,11 @@ app.get('/api/examiner/exams/:examId/export-csv', requireExaminer, (req, res) =>
       a.student_id,
       a.student_name,
       a.status,
+      a.client_ip,
+      a.security_flags,
       `${answers.length}/${questions.length}`,
       getTotalPausedSeconds(a),
+      a.bonus_seconds,
       totalScore,
       maxScore,
       a.paper_verification_code || '',
@@ -542,8 +908,13 @@ app.get('/api/examiner/exams/:examId/export-scripts', requireExaminer, (req, res
     return;
   }
 
+  const filterAttemptId = (req.query.attemptId as string | undefined)?.trim();
   const questions = getQuestionsForExam(exam.id);
-  const attempts = getAttemptsForExam(exam.id);
+  const allAttempts = getAttemptsForExam(exam.id);
+  const attempts = filterAttemptId
+    ? allAttempts.filter((a) => a.id === filterAttemptId)
+    : allAttempts;
+
   const esc = (s: string) =>
     s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
@@ -582,10 +953,13 @@ app.get('/api/examiner/exams/:examId/export-scripts', requireExaminer, (req, res
           <h2 style="border-bottom:2px solid #111; padding-bottom:6px; margin-bottom:8px;">
             Student ID: ${esc(a.student_id)} — ${esc(a.student_name)}
           </h2>
-          <p style="font-size:13px; color:#333; margin-top:0;">
+          <p style="font-size:13px; color:#333; margin-top:0; line-height:1.5;">
             <strong>Exam:</strong> ${esc(exam.title)} (${esc(exam.quiz_code)}) &nbsp;|&nbsp;
             <strong>Status:</strong> ${esc(a.status)} &nbsp;|&nbsp;
-            <strong>Paused Time:</strong> ${getTotalPausedSeconds(a)}s &nbsp;|&nbsp;
+            <strong>Paused:</strong> ${getTotalPausedSeconds(a)}s &nbsp;|&nbsp;
+            <strong>Bonus:</strong> ${a.bonus_seconds}s<br/>
+            <strong>Client IP:</strong> ${esc(a.client_ip)} &nbsp;|&nbsp;
+            <strong>Security Flags:</strong> ${a.security_flags} &nbsp;|&nbsp;
             <strong>Total Graded Score:</strong> ${totalAwarded}/${maxMarks}
             ${
               a.paper_verification_code
@@ -612,10 +986,10 @@ app.get('/api/examiner/exams/:examId/export-scripts', requireExaminer, (req, res
 </head>
 <body style="font-family: Arial, sans-serif; max-width: 860px; margin: 24px auto; color: #111;">
   <div style="margin-bottom:20px; padding:10px; background:#f2f2f2; border:1px solid #bbb; display:flex; justify-content:space-between; align-items:center;">
-    <div><strong>${esc(exam.title)} (${esc(exam.quiz_code)})</strong> — ${attempts.length} Student Script(s)</div>
+    <div><strong>${esc(exam.title)} (${esc(exam.quiz_code)})</strong> — ${attempts.length} Script(s)</div>
     <button onclick="window.print()" style="padding:6px 14px; cursor:pointer; font-weight:bold;">Print / Save as PDF</button>
   </div>
-  ${studentSections || '<p>No student submissions yet.</p>'}
+  ${studentSections || '<p>No student submissions found.</p>'}
 </body>
 </html>`);
 });
@@ -625,10 +999,18 @@ app.get('/api/examiner/exams/:examId/export-scripts', requireExaminer, (req, res
 // ---------------------------------------------------------------------------
 
 app.post('/api/student/login', (req, res) => {
-  const { studentId, studentName, quizCode, existingSessionToken } = req.body as {
+  const ip = getClientIp(req);
+  const rl = checkRateLimit(`student_login:${ip}`, 25, 60_000);
+  if (!rl.allowed) {
+    res.status(429).json({ error: `Too many sign-in attempts. Please wait ${rl.retryAfterSec}s.` });
+    return;
+  }
+
+  const { studentId, studentName, quizCode, roomPin, existingSessionToken } = req.body as {
     studentId?: string;
     studentName?: string;
     quizCode?: string;
+    roomPin?: string;
     existingSessionToken?: string;
   };
 
@@ -645,14 +1027,33 @@ app.post('/api/student/login', (req, res) => {
 
   const sebCheck = verifySebRequest(req, exam);
   if (!sebCheck.ok) {
-    logAuditEvent({
+    const audit = logAuditEvent({
       examId: exam.id,
       studentId: studentId.trim(),
       eventType: 'SEB_BLOCKED',
-      details: sebCheck.reason || 'Non-SEB browser blocked.',
+      details: `${sebCheck.reason || 'Non-SEB browser blocked.'} (IP: ${ip})`,
     });
+    emitAuditEntry(exam.id, audit);
     res.status(403).json({ error: sebCheck.reason, seb_blocked: true });
     return;
+  }
+
+  // Enforce Live Whiteboard Classroom PIN if enabled on this exam
+  if (exam.room_pin && exam.room_pin.trim().length > 0) {
+    if (!roomPin || roomPin.trim().toUpperCase() !== exam.room_pin.trim().toUpperCase()) {
+      const audit = logAuditEvent({
+        examId: exam.id,
+        studentId: studentId.trim(),
+        eventType: 'ROOM_PIN_FAILED',
+        details: `Missing or incorrect Whiteboard Classroom PIN from IP ${ip}.`,
+      });
+      emitAuditEntry(exam.id, audit);
+      res.status(403).json({
+        error: 'This exam requires the 4-digit Classroom Whiteboard PIN written in the exam room.',
+        room_pin_required: true,
+      });
+      return;
+    }
   }
 
   const allowedIds = JSON.parse(exam.allowed_student_ids || '[]') as string[];
@@ -681,17 +1082,27 @@ app.post('/api/student/login', (req, res) => {
 
     db.prepare(
       `INSERT INTO attempts (
-        id, exam_id, student_id, student_name, session_token, status, is_online, last_seen_utc
-      ) VALUES (?, ?, ?, ?, ?, ?, 1, ?)`
-    ).run(attemptId, exam.id, normalizedStudentId, displayName, sessionToken, initialStatus, nowUtcIso());
+        id, exam_id, student_id, student_name, session_token, status, is_online, client_ip, last_seen_utc
+      ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`
+    ).run(
+      attemptId,
+      exam.id,
+      normalizedStudentId,
+      displayName,
+      sessionToken,
+      initialStatus,
+      ip,
+      nowUtcIso()
+    );
 
-    logAuditEvent({
+    const audit = logAuditEvent({
       examId: exam.id,
       attemptId,
       studentId: normalizedStudentId,
       eventType: 'STUDENT_LOGIN',
-      details: `Initial login (${initialStatus}).`,
+      details: `Initial login (${initialStatus}) from IP ${ip}.`,
     });
+    emitAuditEntry(exam.id, audit);
 
     const attempt = getAttemptById(attemptId)!;
     broadcastAttemptUpdate(exam, attemptId);
@@ -706,19 +1117,21 @@ app.post('/api/student/login', (req, res) => {
     return;
   }
 
-  // Same device/browser session resuming seamlessly (e.g., page refresh or returning from approved break)
+  // Same device/browser session resuming seamlessly
   if (existingSessionToken && existingSessionToken === existing.session_token) {
-    db.prepare(`UPDATE attempts SET is_online = 1, last_seen_utc = ? WHERE id = ?`).run(
-      nowUtcIso(),
-      existing.id
-    );
-    logAuditEvent({
+    db.prepare(
+      `UPDATE attempts SET is_online = 1, went_offline_at_utc = NULL, client_ip = ?, last_seen_utc = ? WHERE id = ?`
+    ).run(ip, nowUtcIso(), existing.id);
+
+    const audit = logAuditEvent({
       examId: exam.id,
       attemptId: existing.id,
       studentId: existing.student_id,
       eventType: 'STUDENT_SESSION_RESUMED',
-      details: `Resumed with matching session token (status=${existing.status}).`,
+      details: `Resumed with matching session token (status=${existing.status}, IP=${ip}).`,
     });
+    emitAuditEntry(exam.id, audit);
+
     const refreshed = getAttemptById(existing.id)!;
     broadcastAttemptUpdate(exam, existing.id);
     res.json({
@@ -731,7 +1144,6 @@ app.post('/api/student/login', (req, res) => {
     return;
   }
 
-  // Already finally submitted -> block new takeover
   if (existing.status === 'SUBMITTED') {
     res.status(403).json({
       error: `Attempt for ${existing.student_id} has already been submitted.`,
@@ -739,23 +1151,22 @@ app.post('/api/student/login', (req, res) => {
     return;
   }
 
-  // If currently SWITCHED_TO_PAPER and logging back in on a restarted/different PC without token,
-  // hold for Examiner "Return to PC" decision rather than locking them out permanently.
   if (existing.status === 'SWITCHED_TO_PAPER') {
     const pendingToken = crypto.randomBytes(24).toString('hex');
     pendingReentryTokens.set(existing.id, pendingToken);
 
     db.prepare(
-      `UPDATE attempts SET paper_return_requested = 1, last_seen_utc = ? WHERE id = ?`
-    ).run(nowUtcIso(), existing.id);
+      `UPDATE attempts SET paper_return_requested = 1, client_ip = ?, last_seen_utc = ? WHERE id = ?`
+    ).run(ip, nowUtcIso(), existing.id);
 
-    logAuditEvent({
+    const audit = logAuditEvent({
       examId: exam.id,
       attemptId: existing.id,
       studentId: existing.student_id,
       eventType: 'PAPER_RETURN_REQUESTED',
-      details: 'Student signed back in after switching to paper; awaiting examiner decision to resume on PC.',
+      details: `Student signed back in after switching to paper (IP: ${ip}); awaiting examiner decision to resume on PC.`,
     });
+    emitAuditEntry(exam.id, audit);
 
     const updated = getAttemptById(existing.id)!;
     broadcastAttemptUpdate(exam, existing.id);
@@ -770,22 +1181,22 @@ app.post('/api/student/login', (req, res) => {
     return;
   }
 
-  // Single-session lock: different device or crashed session without token -> hold for Examiner Re-Entry Approval
+  // Single-session lock: hold second/restarted login for Examiner Re-Entry Approval
   const pendingToken = crypto.randomBytes(24).toString('hex');
   pendingReentryTokens.set(existing.id, pendingToken);
 
-  db.prepare(`UPDATE attempts SET status = 'REENTRY_PENDING', last_seen_utc = ? WHERE id = ?`).run(
-    nowUtcIso(),
-    existing.id
-  );
+  db.prepare(
+    `UPDATE attempts SET status = 'REENTRY_PENDING', client_ip = ?, last_seen_utc = ? WHERE id = ?`
+  ).run(ip, nowUtcIso(), existing.id);
 
-  logAuditEvent({
+  const audit = logAuditEvent({
     examId: exam.id,
     attemptId: existing.id,
     studentId: existing.student_id,
     eventType: 'REENTRY_REQUESTED',
-    details: 'Second login or post-crash login held pending examiner re-entry approval.',
+    details: `Second login or post-crash login from IP ${ip} held pending examiner re-entry approval.`,
   });
+  emitAuditEntry(exam.id, audit);
 
   const updated = getAttemptById(existing.id)!;
   broadcastAttemptUpdate(exam, existing.id);
@@ -857,7 +1268,7 @@ app.get('/api/student/session/:attemptId', (req, res) => {
   });
 });
 
-// HTTP fallback for offline answer flush
+// HTTP fallback for offline answer flush (also SEB-checked + signature-checked)
 app.post('/api/student/sync', (req, res) => {
   const token = req.header('x-student-token') || '';
   const { attemptId, updates } = req.body as {
@@ -867,6 +1278,7 @@ app.post('/api/student/sync', (req, res) => {
       answerText: string;
       clientUpdatedAt: string;
       revision: number;
+      signature?: string;
     }>;
   };
 
@@ -882,41 +1294,32 @@ app.post('/api/student/sync', (req, res) => {
   }
 
   const exam = getExamById(attempt.exam_id)!;
+  const sebCheck = verifySebRequest(req, exam);
+  if (!sebCheck.ok) {
+    res.status(403).json({ error: sebCheck.reason, seb_blocked: true });
+    return;
+  }
+
   const nowMs = Date.now();
-  const effectiveEndMs = getEffectiveEndTimeMs(exam, attempt, nowMs);
-  // Allow offline recovery flush within 30 min grace if written before paper-switch or deadline
-  const graceAllowed = nowMs <= effectiveEndMs + 30 * 60 * 1000;
-  if (!graceAllowed) {
-    res.status(403).json({ error: 'Submission window closed.' });
+  if (!isExamUnlocked(exam, nowMs)) {
+    res.status(403).json({ error: 'Exam has not started yet.' });
     return;
   }
 
   const savedRows = [];
   for (const u of updates) {
-    if (
-      attempt.status === 'SWITCHED_TO_PAPER' &&
-      attempt.paper_switched_at_utc &&
-      Date.parse(u.clientUpdatedAt) > Date.parse(attempt.paper_switched_at_utc) + 5000
-    ) {
-      continue; // Ignore edits made after paper switch freeze
+    const result = processStudentAnswerUpdate({ exam, attempt, update: u, nowMs });
+    if (result.ok && result.saved) {
+      savedRows.push(result.saved);
+    } else if (result.error) {
+      res.status(403).json({ error: result.error });
+      return;
     }
-    const saved = upsertAnswer({
-      attemptId: attempt.id,
-      questionId: u.questionId,
-      answerText: u.answerText,
-      clientUpdatedAt: u.clientUpdatedAt,
-      revision: u.revision || 1,
-    });
-    autoGradeMcqIfApplicable(exam.id, attempt.id, u.questionId, u.answerText);
-    savedRows.push(saved);
-
-    io.to(`examiner:exam:${exam.id}`).emit('dashboard:answer_updated', {
-      exam_id: exam.id,
-      attempt_id: attempt.id,
-      answer: saved,
-      server_time_utc: nowUtcIso(),
-    });
   }
+
+  db.prepare(
+    `UPDATE attempts SET is_online = 1, went_offline_at_utc = NULL, last_seen_utc = ? WHERE id = ?`
+  ).run(nowUtcIso(), attempt.id);
 
   res.json({ ok: true, savedCount: savedRows.length, server_time_utc: nowUtcIso() });
 });
@@ -927,8 +1330,8 @@ app.post('/api/student/sync', (req, res) => {
 
 io.on('connection', (socket) => {
   socket.on('examiner:join', ({ token, examId }: { token?: string; examId?: string }) => {
-    if (!token || !validExaminerTokens.has(token)) {
-      socket.emit('auth:error', { message: 'Invalid examiner token.' });
+    if (!verifyExaminerToken(token)) {
+      socket.emit('auth:error', { message: 'Invalid or expired examiner token.' });
       return;
     }
     socket.data.isExaminer = true;
@@ -947,6 +1350,21 @@ io.on('connection', (socket) => {
     const attempt = getAttemptById(attemptId);
     if (!attempt) return;
 
+    const exam = getExamById(attempt.exam_id)!;
+    // End-to-end SEB check on WebSocket handshake headers when SEB is required
+    const sebCheck = verifySebHeaders({
+      exam,
+      configKeyHeader: socket.handshake.headers['x-safeexambrowser-configkeyhash'] as
+        | string
+        | undefined,
+      userAgent: socket.handshake.headers['user-agent'] as string | undefined,
+    });
+    if (!sebCheck.ok) {
+      socket.emit('auth:error', { message: sebCheck.reason || 'SEB required.' });
+      socket.disconnect(true);
+      return;
+    }
+
     const pendingToken = pendingReentryTokens.get(attempt.id);
     if (token !== attempt.session_token && token !== pendingToken) {
       socket.emit('auth:error', { message: 'Session superseded or invalid.' });
@@ -960,11 +1378,9 @@ io.on('connection', (socket) => {
 
     if (token === attempt.session_token) {
       activeSocketToAttempt.set(socket.id, attempt.id);
-      db.prepare(`UPDATE attempts SET is_online = 1, last_seen_utc = ? WHERE id = ?`).run(
-        nowUtcIso(),
-        attempt.id
-      );
-      const exam = getExamById(attempt.exam_id)!;
+      db.prepare(
+        `UPDATE attempts SET is_online = 1, went_offline_at_utc = NULL, last_seen_utc = ? WHERE id = ?`
+      ).run(nowUtcIso(), attempt.id);
       broadcastAttemptUpdate(exam, attempt.id);
     }
 
@@ -977,10 +1393,9 @@ io.on('connection', (socket) => {
     const attempt = getAttemptById(attemptId);
     if (!attempt || socket.data.studentToken !== attempt.session_token) return;
 
-    db.prepare(`UPDATE attempts SET is_online = 1, last_seen_utc = ? WHERE id = ?`).run(
-      nowUtcIso(),
-      attempt.id
-    );
+    db.prepare(
+      `UPDATE attempts SET is_online = 1, went_offline_at_utc = NULL, last_seen_utc = ? WHERE id = ?`
+    ).run(nowUtcIso(), attempt.id);
     socket.emit('clock:sync', { server_time_utc: nowUtcIso() });
   });
 
@@ -994,6 +1409,7 @@ io.on('connection', (socket) => {
           answerText: string;
           clientUpdatedAt: string;
           revision: number;
+          signature?: string;
         }>;
       },
       ack?: (resp: { ok: boolean; syncedQuestionIds?: string[]; error?: string }) => void
@@ -1011,43 +1427,19 @@ io.on('connection', (socket) => {
         return;
       }
 
-      const effectiveEndMs = getEffectiveEndTimeMs(exam, attempt, nowMs);
-      if (nowMs > effectiveEndMs + 30 * 60 * 1000) {
-        ack?.({ ok: false, error: 'Exam submission deadline has passed.' });
-        return;
-      }
-
       const syncedIds: string[] = [];
       for (const u of payload.updates || []) {
-        if (
-          attempt.status === 'SWITCHED_TO_PAPER' &&
-          attempt.paper_switched_at_utc &&
-          Date.parse(u.clientUpdatedAt) > Date.parse(attempt.paper_switched_at_utc) + 5000
-        ) {
-          continue;
+        const res = processStudentAnswerUpdate({ exam, attempt, update: u, nowMs });
+        if (!res.ok) {
+          ack?.({ ok: false, error: res.error });
+          return;
         }
-        const saved = upsertAnswer({
-          attemptId: attempt.id,
-          questionId: u.questionId,
-          answerText: u.answerText,
-          clientUpdatedAt: u.clientUpdatedAt,
-          revision: u.revision || 1,
-        });
-        autoGradeMcqIfApplicable(exam.id, attempt.id, u.questionId, u.answerText);
         syncedIds.push(u.questionId);
-
-        io.to(`examiner:exam:${exam.id}`).emit('dashboard:answer_updated', {
-          exam_id: exam.id,
-          attempt_id: attempt.id,
-          answer: saved,
-          server_time_utc: nowUtcIso(),
-        });
       }
 
-      db.prepare(`UPDATE attempts SET last_seen_utc = ?, is_online = 1 WHERE id = ?`).run(
-        nowUtcIso(),
-        attempt.id
-      );
+      db.prepare(
+        `UPDATE attempts SET last_seen_utc = ?, is_online = 1, went_offline_at_utc = NULL WHERE id = ?`
+      ).run(nowUtcIso(), attempt.id);
 
       ack?.({ ok: true, syncedQuestionIds: syncedIds });
     }
@@ -1061,13 +1453,14 @@ io.on('connection', (socket) => {
     if (attempt.status !== 'ACTIVE') return;
 
     db.prepare(`UPDATE attempts SET status = 'BREAK_REQUESTED' WHERE id = ?`).run(attempt.id);
-    logAuditEvent({
+    const audit = logAuditEvent({
       examId: attempt.exam_id,
       attemptId: attempt.id,
       studentId: attempt.student_id,
       eventType: 'BREAK_REQUESTED',
       details: reason?.trim() || 'Student requested break (e.g., bathroom).',
     });
+    emitAuditEntry(attempt.exam_id, audit);
 
     const exam = getExamById(attempt.exam_id)!;
     broadcastAttemptUpdate(exam, attempt.id);
@@ -1088,7 +1481,9 @@ io.on('connection', (socket) => {
     if (attempt.status === 'SUBMITTED' || attempt.status === 'SWITCHED_TO_PAPER') return;
 
     const freezeTime = nowUtcIso();
-    const code = attempt.paper_verification_code || generatePaperVerificationCode(attempt.id, attempt.student_id, freezeTime);
+    const code =
+      attempt.paper_verification_code ||
+      generatePaperVerificationCode(attempt.id, attempt.student_id, freezeTime);
 
     db.prepare(
       `UPDATE attempts
@@ -1099,13 +1494,14 @@ io.on('connection', (socket) => {
        WHERE id = ?`
     ).run(freezeTime, code, attempt.id);
 
-    logAuditEvent({
+    const audit = logAuditEvent({
       examId: attempt.exam_id,
       attemptId: attempt.id,
       studentId: attempt.student_id,
       eventType: 'SWITCHED_TO_PAPER',
       details: `Student switched to paper (${code}). ${payload?.reason || ''}`.trim(),
     });
+    emitAuditEntry(attempt.exam_id, audit);
 
     const exam = getExamById(attempt.exam_id)!;
     broadcastAttemptUpdate(exam, attempt.id);
@@ -1128,13 +1524,14 @@ io.on('connection', (socket) => {
       attempt.id
     );
 
-    logAuditEvent({
+    const audit = logAuditEvent({
       examId: attempt.exam_id,
       attemptId: attempt.id,
       studentId: attempt.student_id,
       eventType: 'PAPER_RETURN_REQUESTED',
       details: reason?.trim() || 'Student requested examiner permission to switch back from paper to PC.',
     });
+    emitAuditEntry(attempt.exam_id, audit);
 
     const exam = getExamById(attempt.exam_id)!;
     broadcastAttemptUpdate(exam, attempt.id);
@@ -1163,13 +1560,14 @@ io.on('connection', (socket) => {
       attempt.id
     );
 
-    logAuditEvent({
+    const audit = logAuditEvent({
       examId: attempt.exam_id,
       attemptId: attempt.id,
       studentId: attempt.student_id,
       eventType: 'STUDENT_SUBMITTED',
-      details: 'Student submitted exam early/voluntarily.',
+      details: 'Student submitted exam voluntarily.',
     });
+    emitAuditEntry(attempt.exam_id, audit);
 
     const exam = getExamById(attempt.exam_id)!;
     broadcastAttemptUpdate(exam, attempt.id);
@@ -1184,22 +1582,18 @@ io.on('connection', (socket) => {
     if (attempt.status !== 'ACTIVE') return;
 
     const eventType = type || 'WINDOW_FOCUS_LOST';
-    logAuditEvent({
+    incrementSecurityFlags(attempt.id);
+    const audit = logAuditEvent({
       examId: attempt.exam_id,
       attemptId: attempt.id,
       studentId: attempt.student_id,
       eventType,
-      details: details || 'Student window lost focus or exited fullscreen.',
+      details: details || 'Student window lost focus or attempted restricted action.',
     });
+    emitAuditEntry(attempt.exam_id, audit);
 
     const exam = getExamById(attempt.exam_id)!;
-    io.to(`examiner:exam:${exam.id}`).emit('dashboard:audit_added', {
-      exam_id: exam.id,
-      student_id: attempt.student_id,
-      event_type: eventType,
-      details: details || 'Student window lost focus or exited fullscreen.',
-      created_at_utc: nowUtcIso(),
-    });
+    broadcastAttemptUpdate(exam, attempt.id);
   });
 
   // --- Examiner Real-Time Controls ---
@@ -1229,7 +1623,7 @@ io.on('connection', (socket) => {
          WHERE id = ?`
       ).run(pauseTimer ? 1 : 0, allowClose ? 1 : 0, pauseTimer ? nowIso : null, attempt.id);
 
-      logAuditEvent({
+      const audit = logAuditEvent({
         examId: attempt.exam_id,
         attemptId: attempt.id,
         studentId: attempt.student_id,
@@ -1238,6 +1632,7 @@ io.on('connection', (socket) => {
           allowClose ? ', Window Exit Allowed' : ', Screen Privacy-Locked'
         }).`,
       });
+      emitAuditEntry(attempt.exam_id, audit);
 
       const exam = getExamById(attempt.exam_id)!;
       broadcastAttemptUpdate(exam, attempt.id);
@@ -1260,13 +1655,14 @@ io.on('connection', (socket) => {
        WHERE id = ?`
     ).run(totalPaused, attempt.id);
 
-    logAuditEvent({
+    const audit = logAuditEvent({
       examId: attempt.exam_id,
       attemptId: attempt.id,
       studentId: attempt.student_id,
       eventType: 'BREAK_ENDED',
       details: `Examiner resumed exam (cumulative paused time: ${totalPaused}s).`,
     });
+    emitAuditEntry(attempt.exam_id, audit);
 
     const exam = getExamById(attempt.exam_id)!;
     broadcastAttemptUpdate(exam, attempt.id);
@@ -1292,17 +1688,19 @@ io.on('connection', (socket) => {
              status = ?,
              bonus_seconds = bonus_seconds + ?,
              is_online = 1,
+             went_offline_at_utc = NULL,
              last_seen_utc = ?
          WHERE id = ?`
       ).run(promotedToken, nextStatus, addedBonus, nowUtcIso(), attempt.id);
 
-      logAuditEvent({
+      const audit = logAuditEvent({
         examId: attempt.exam_id,
         attemptId: attempt.id,
         studentId: attempt.student_id,
         eventType: 'REENTRY_APPROVED',
         details: `Examiner approved re-entry (+${addedBonus}s compensation).`,
       });
+      emitAuditEntry(attempt.exam_id, audit);
 
       io.to(`attempt:${attempt.id}`).emit('reentry:approved', {
         sessionToken: promotedToken,
@@ -1318,7 +1716,9 @@ io.on('connection', (socket) => {
     if (!attempt || attempt.status === 'SUBMITTED' || attempt.status === 'SWITCHED_TO_PAPER') return;
 
     const freezeTime = nowUtcIso();
-    const code = attempt.paper_verification_code || generatePaperVerificationCode(attempt.id, attempt.student_id, freezeTime);
+    const code =
+      attempt.paper_verification_code ||
+      generatePaperVerificationCode(attempt.id, attempt.student_id, freezeTime);
 
     db.prepare(
       `UPDATE attempts
@@ -1329,13 +1729,14 @@ io.on('connection', (socket) => {
        WHERE id = ?`
     ).run(freezeTime, code, attempt.id);
 
-    logAuditEvent({
+    const audit = logAuditEvent({
       examId: attempt.exam_id,
       attemptId: attempt.id,
       studentId: attempt.student_id,
       eventType: 'EXAMINER_MARKED_PAPER_SWITCH',
       details: `Examiner recorded switch to paper (${code}).`,
     });
+    emitAuditEntry(attempt.exam_id, audit);
 
     const exam = getExamById(attempt.exam_id)!;
     broadcastAttemptUpdate(exam, attempt.id);
@@ -1379,11 +1780,12 @@ io.on('connection', (socket) => {
              paused_seconds = paused_seconds + ?,
              bonus_seconds = bonus_seconds + ?,
              is_online = 1,
+             went_offline_at_utc = NULL,
              last_seen_utc = ?
          WHERE id = ?`
       ).run(promotedToken, nextStatus, elapsedPaperSec, extraBonusSec, nowUtcIso(), attempt.id);
 
-      logAuditEvent({
+      const audit = logAuditEvent({
         examId: attempt.exam_id,
         attemptId: attempt.id,
         studentId: attempt.student_id,
@@ -1394,6 +1796,7 @@ io.on('connection', (socket) => {
           attempt.paper_verification_code || 'N/A'
         } retained).`,
       });
+      emitAuditEntry(attempt.exam_id, audit);
 
       if (hadPendingReentry) {
         io.to(`attempt:${attempt.id}`).emit('reentry:approved', {
@@ -1414,26 +1817,26 @@ io.on('connection', (socket) => {
     if (!attemptId) return;
     activeSocketToAttempt.delete(socket.id);
 
-    // Check if another active socket exists for the same attempt before marking offline
     const stillConnected = Array.from(activeSocketToAttempt.values()).includes(attemptId);
     if (stillConnected) return;
 
     const attempt = getAttemptById(attemptId);
     if (!attempt) return;
 
-    db.prepare(`UPDATE attempts SET is_online = 0, last_seen_utc = ? WHERE id = ?`).run(
-      nowUtcIso(),
-      attempt.id
-    );
+    const offlineIso = nowUtcIso();
+    db.prepare(
+      `UPDATE attempts SET is_online = 0, went_offline_at_utc = COALESCE(went_offline_at_utc, ?), last_seen_utc = ? WHERE id = ?`
+    ).run(offlineIso, offlineIso, attempt.id);
 
     if (attempt.status !== 'SUBMITTED' && attempt.status !== 'SWITCHED_TO_PAPER') {
-      logAuditEvent({
+      const audit = logAuditEvent({
         examId: attempt.exam_id,
         attemptId: attempt.id,
         studentId: attempt.student_id,
         eventType: 'STUDENT_OFFLINE',
         details: 'Student WebSocket connection dropped.',
       });
+      emitAuditEntry(attempt.exam_id, audit);
     }
 
     const exam = getExamById(attempt.exam_id);
@@ -1452,17 +1855,17 @@ setInterval(() => {
   const exams = getAllExams();
 
   for (const exam of exams) {
-    // 1. Simultaneous global unlock when start_time_utc arrives
     if (!unlockedExams.has(exam.id) && isExamUnlocked(exam, nowMs)) {
       unlockedExams.add(exam.id);
       db.prepare(`UPDATE attempts SET status = 'ACTIVE' WHERE exam_id = ? AND status = 'WAITING'`).run(
         exam.id
       );
-      logAuditEvent({
+      const audit = logAuditEvent({
         examId: exam.id,
         eventType: 'EXAM_UNLOCKED',
         details: 'Global start time reached; questions unlocked for all waiting students.',
       });
+      emitAuditEntry(exam.id, audit);
       io.to(`exam:${exam.id}`).emit('exam:unlocked', {
         exam_id: exam.id,
         server_time_utc: nowUtcIso(),
@@ -1472,10 +1875,11 @@ setInterval(() => {
       }
     }
 
-    // 2. Per-student authoritative auto-submit when effective_end_time expires
     const attempts = getAttemptsForExam(exam.id);
     for (const attempt of attempts) {
       if (attempt.status === 'SUBMITTED' || attempt.status === 'SWITCHED_TO_PAPER') continue;
+      // If student is currently offline before deadline, allow brief reconnection window before sealing if desired,
+      // or seal at effectiveEndMs while permitting post-deadline offline recovery sync via went_offline_at_utc!
       const effectiveEndMs = getEffectiveEndTimeMs(exam, attempt, nowMs);
       if (nowMs >= effectiveEndMs) {
         const submittedAt = nowUtcIso();
@@ -1485,13 +1889,14 @@ setInterval(() => {
            WHERE id = ?`
         ).run(submittedAt, attempt.id);
 
-        logAuditEvent({
+        const audit = logAuditEvent({
           examId: exam.id,
           attemptId: attempt.id,
           studentId: attempt.student_id,
           eventType: 'AUTO_SUBMITTED_TIME_UP',
           details: 'Server authoritative deadline reached; attempt locked and auto-submitted.',
         });
+        emitAuditEntry(exam.id, audit);
 
         io.to(`attempt:${attempt.id}`).emit('attempt:auto_submitted', {
           attempt_id: attempt.id,
@@ -1504,7 +1909,7 @@ setInterval(() => {
 }, 1000);
 
 // ---------------------------------------------------------------------------
-// Serve Production React Frontend (Single-Service Cloud / LAN Deployment)
+// Serve Production React Frontend
 // ---------------------------------------------------------------------------
 
 const frontendDist = path.resolve(__dirname, '..', '..', 'frontend', 'dist');
