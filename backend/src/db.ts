@@ -87,6 +87,7 @@ export function initDatabase(): void {
       bonus_seconds INTEGER NOT NULL DEFAULT 0,
       paper_switched_at_utc TEXT,
       paper_verification_code TEXT,
+      paper_return_requested INTEGER NOT NULL DEFAULT 0,
       submitted_at_utc TEXT,
       last_seen_utc TEXT NOT NULL,
       UNIQUE(exam_id, student_id),
@@ -125,6 +126,12 @@ export function initDatabase(): void {
       created_at_utc TEXT NOT NULL
     );
   `);
+
+  // Safe migration for existing local SQLite databases
+  const attemptCols = db.prepare(`PRAGMA table_info(attempts)`).all() as Array<{ name: string }>;
+  if (!attemptCols.some((c) => c.name === 'paper_return_requested')) {
+    db.exec(`ALTER TABLE attempts ADD COLUMN paper_return_requested INTEGER NOT NULL DEFAULT 0;`);
+  }
 
   seedSyntheticExamsIfEmpty();
 }

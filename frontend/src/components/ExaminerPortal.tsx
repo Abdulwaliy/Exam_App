@@ -296,6 +296,18 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
     socketRef.current?.emit('examiner:mark_paper_switch', { attemptId });
   };
 
+  const resumeFromPaperToPc = (
+    attemptId: string,
+    compensateElapsed: boolean,
+    bonusSeconds = 0
+  ) => {
+    socketRef.current?.emit('examiner:resume_from_paper', {
+      attemptId,
+      compensateElapsed,
+      bonusSeconds,
+    });
+  };
+
   const handleSaveGrade = async (questionId: string) => {
     if (!token || !selectedAttemptId || !selectedExamId) return;
     const entry = gradeInputs[questionId] || { marks: '0', feedback: '' };
@@ -560,6 +572,7 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
             >
               {ex.quiz_code}: {ex.break_requests ? `${ex.break_requests} break req ` : ''}
               {ex.reentry_requests ? `${ex.reentry_requests} re-entry ` : ''}
+              {ex.paper_return_requests ? `${ex.paper_return_requests} return-to-PC ` : ''}
               {ex.offline_count ? `${ex.offline_count} offline` : ''}
             </button>
           ))}
@@ -710,7 +723,9 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                           );
                     const isSelected = a.id === selectedAttemptId;
                     const needsAction =
-                      a.status === 'BREAK_REQUESTED' || a.status === 'REENTRY_PENDING';
+                      a.status === 'BREAK_REQUESTED' ||
+                      a.status === 'REENTRY_PENDING' ||
+                      (a.status === 'SWITCHED_TO_PAPER' && Boolean(a.paper_return_requested));
 
                     return (
                       <div
@@ -743,7 +758,9 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                           </div>
                           <span
                             className={`text-[11px] font-mono px-2 py-0.5 rounded-sm font-semibold ${
-                              a.status === 'BREAK_REQUESTED' || a.status === 'REENTRY_PENDING'
+                              a.status === 'BREAK_REQUESTED' ||
+                              a.status === 'REENTRY_PENDING' ||
+                              (a.status === 'SWITCHED_TO_PAPER' && a.paper_return_requested)
                                 ? 'bg-amber-500 text-slate-950'
                                 : a.status === 'ON_BREAK'
                                 ? 'bg-blue-600 text-white'
@@ -756,7 +773,9 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                                 : 'bg-slate-200 text-slate-800'
                             }`}
                           >
-                            {a.status}
+                            {a.status === 'SWITCHED_TO_PAPER' && a.paper_return_requested
+                              ? 'PAPER → PC REQ'
+                              : a.status}
                           </span>
                         </div>
 
@@ -840,6 +859,48 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                                 className="px-2.5 py-1 bg-emerald-700 text-white text-xs font-semibold rounded-sm cursor-pointer"
                               >
                                 Approve (+2m Lost Time)
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {selectedAttempt.status === 'SWITCHED_TO_PAPER' && (
+                          <div className="p-3 bg-purple-50 border border-purple-300 rounded-sm space-y-2.5">
+                            <div className="text-xs text-purple-950">
+                              <strong>Currently on Paper</strong> (Code:{' '}
+                              <code className="font-mono">
+                                {selectedAttempt.paper_verification_code || 'N/A'}
+                              </code>
+                              ).{' '}
+                              {selectedAttempt.paper_return_requested ? (
+                                <strong className="text-amber-800">
+                                  Student requested permission to return to PC.
+                                </strong>
+                              ) : (
+                                'As examiner, you may return this student back to typing on their PC:'
+                              )}
+                            </div>
+                            <div className="flex flex-wrap gap-2">
+                              <button
+                                type="button"
+                                onClick={() => resumeFromPaperToPc(selectedAttempt.id, false, 0)}
+                                className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-sm cursor-pointer"
+                              >
+                                Allow Return to PC (Keep Original Timer)
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => resumeFromPaperToPc(selectedAttempt.id, true, 0)}
+                                className="px-3 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold rounded-sm cursor-pointer"
+                              >
+                                Allow Return to PC (Compensate Outage/Paper Time)
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => resumeFromPaperToPc(selectedAttempt.id, false, 300)}
+                                className="px-3 py-1.5 border border-slate-400 bg-white hover:bg-slate-100 text-slate-900 text-xs font-semibold rounded-sm cursor-pointer"
+                              >
+                                Allow Return to PC (+5m Bonus)
                               </button>
                             </div>
                           </div>

@@ -249,6 +249,17 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
       void loadFullSession(attemptId, data.sessionToken);
     });
 
+    sock.on('paper:resumed_to_pc', (data: { sessionToken: string; server_time_utc: string }) => {
+      updateServerOffset(data.server_time_utc);
+      setSessionToken(data.sessionToken);
+      setReentryPending(false);
+      if (exam && attempt) {
+        localStorage.setItem(getStoredTokenKey(exam.quiz_code, attempt.student_id), data.sessionToken);
+      }
+      sock.emit('student:join', { attemptId, token: data.sessionToken });
+      void loadFullSession(attemptId, data.sessionToken);
+    });
+
     sock.on('attempt:auto_submitted', () => {
       void flushOfflineAnswers();
       void loadFullSession(attemptId, sessionToken);
@@ -516,16 +527,28 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
         <div className="max-w-lg w-full bg-white border border-slate-300 rounded-md p-8 text-center">
           <AlertTriangle className="w-10 h-10 text-amber-600 mx-auto mb-3" />
           <h2 className="text-xl font-bold text-slate-900 mb-2">
-            Waiting for Examiner Re-Entry Approval
+            {attempt.status === 'SWITCHED_TO_PAPER'
+              ? 'Waiting for Examiner Decision to Return to PC'
+              : 'Waiting for Examiner Re-Entry Approval'}
           </h2>
           <p className="text-sm text-slate-600 mb-4">
-            An existing session was detected for <strong>{attempt.student_id}</strong> in{' '}
-            <strong>{exam.quiz_code}</strong>. For academic integrity, re-entering after a device restart
-            or disconnect requires one-click approval from the examiner's dashboard.
+            {attempt.status === 'SWITCHED_TO_PAPER' ? (
+              <>
+                Attempt <strong>{attempt.student_id}</strong> in <strong>{exam.quiz_code}</strong> is
+                currently marked as <strong>Switched to Paper</strong>. The examiner has been notified
+                and can switch your session back to the PC from their dashboard.
+              </>
+            ) : (
+              <>
+                An existing session was detected for <strong>{attempt.student_id}</strong> in{' '}
+                <strong>{exam.quiz_code}</strong>. For academic integrity, re-entering after a device
+                restart or disconnect requires one-click approval from the examiner's dashboard.
+              </>
+            )}
           </p>
           <div className="p-3 bg-slate-50 border border-slate-200 text-xs text-slate-700 rounded-sm">
-            Keep this window open — your previous answers are preserved and will load automatically as
-            soon as the examiner clicks <strong>Approve Re-Entry</strong>.
+            Keep this window open — your previous digital answers are preserved and will load
+            automatically as soon as the examiner approves your return to the PC.
           </div>
         </div>
       </div>
@@ -641,8 +664,35 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
 
           <p className="text-xs text-slate-600 mb-4">
             Please write your <strong>Student ID</strong> and the <strong>Paper Verification Code</strong>{' '}
-            above at the top of your paper answer booklet.
+            above at the top of your paper answer booklet. If your network/PC issue is resolved, the
+            examiner can switch you back to typing on this PC at any time.
           </p>
+
+          <div className="mb-4 p-3 bg-amber-50 border border-amber-300 rounded-sm flex flex-wrap items-center justify-between gap-2">
+            {attempt.paper_return_requested ? (
+              <span className="text-xs font-semibold text-amber-900">
+                Return-to-PC request sent — awaiting examiner decision on dashboard...
+              </span>
+            ) : (
+              <>
+                <span className="text-xs text-amber-950">
+                  Ready to resume typing on this computer?
+                </span>
+                <button
+                  type="button"
+                  disabled={!isOnline}
+                  onClick={() =>
+                    socketRef.current?.emit('student:request_return_to_pc', {
+                      reason: 'Student ready to resume digital writing on PC',
+                    })
+                  }
+                  className="px-3 py-1.5 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-white text-xs font-semibold rounded-sm cursor-pointer"
+                >
+                  {isOnline ? 'Request Return to PC' : 'Reconnect Wi-Fi to Request Return'}
+                </button>
+              </>
+            )}
+          </div>
 
           <div className="flex flex-wrap gap-3">
             <button

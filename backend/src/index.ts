@@ -92,6 +92,7 @@ function enrichAttempt(exam: ExamRow, attempt: AttemptRow, nowMs = Date.now()) {
     is_online: attempt.is_online === 1,
     break_paused_timer: attempt.break_paused_timer === 1,
     break_allow_close: attempt.break_allow_close === 1,
+    paper_return_requested: attempt.paper_return_requested === 1,
     total_paused_seconds: getTotalPausedSeconds(attempt, nowMs),
     remaining_seconds: getRemainingSeconds(exam, attempt, nowMs),
     effective_end_utc: new Date(effectiveEndMs).toISOString(),
@@ -242,6 +243,9 @@ app.get('/api/examiner/exams', requireExaminer, (_req, res) => {
     const questionCount = getQuestionsForExam(exam.id).length;
     const breakRequests = attempts.filter((a) => a.status === 'BREAK_REQUESTED').length;
     const reentryRequests = attempts.filter((a) => a.status === 'REENTRY_PENDING').length;
+    const paperReturnRequests = attempts.filter(
+      (a) => a.status === 'SWITCHED_TO_PAPER' && a.paper_return_requested === 1
+    ).length;
     const offlineActive = attempts.filter(
       (a) => a.is_online === 0 && a.status !== 'SUBMITTED' && a.status !== 'SWITCHED_TO_PAPER'
     ).length;
@@ -255,9 +259,10 @@ app.get('/api/examiner/exams', requireExaminer, (_req, res) => {
       question_count: questionCount,
       student_count: attempts.length,
       online_count: attempts.filter((a) => a.is_online === 1).length,
-      alert_count: breakRequests + reentryRequests + offlineActive,
+      alert_count: breakRequests + reentryRequests + paperReturnRequests + offlineActive,
       break_requests: breakRequests,
       reentry_requests: reentryRequests,
+      paper_return_requests: paperReturnRequests,
       offline_count: offlineActive,
     };
   });
@@ -584,9 +589,13 @@ app.get('/api/examiner/exams/:examId/export-scripts', requireExaminer, (req, res
             <strong>Total Graded Score:</strong> ${totalAwarded}/${maxMarks}
             ${
               a.paper_verification_code
-                ? `<br/><strong>Switched to Paper At:</strong> ${esc(a.paper_switched_at_utc || '')} (Code: ${esc(
-                    a.paper_verification_code
-                  )})`
+                ? a.status === 'SWITCHED_TO_PAPER'
+                  ? `<br/><strong>Switched to Paper At:</strong> ${esc(
+                      a.paper_switched_at_utc || ''
+                    )} (Code: ${esc(a.paper_verification_code)})`
+                  : `<br/><strong>Includes Partial Paper Segment:</strong> Code ${esc(
+                      a.paper_verification_code
+                    )} (Later resumed on PC by examiner)`
                 : ''
             }
           </p>
@@ -722,10 +731,41 @@ app.post('/api/student/login', (req, res) => {
     return;
   }
 
-  // Already submitted or switched to paper -> read-only summary allowed? Block new takeover
-  if (existing.status === 'SUBMITTED' || existing.status === 'SWITCHED_TO_PAPER') {
+  // Already finally submitted -> block new takeover
+  if (existing.status === 'SUBMITTED') {
     res.status(403).json({
-      error: `Attempt for ${existing.student_id} is already marked as ${existing.status}. Please speak to the examiner.`,
+      error: `Attempt for ${existing.student_id} has already been submitted.`,
+    });
+    return;
+  }
+
+  // If currently SWITCHED_TO_PAPER and logging back in on a restarted/different PC without token,
+  // hold for Examiner "Return to PC" decision rather than locking them out permanently.
+  if (existing.status === 'SWITCHED_TO_PAPER') {
+    const pendingToken = crypto.randomBytes(24).toString('hex');
+    pendingReentryTokens.set(existing.id, pendingToken);
+
+    db.prepare(
+      `UPDATE attempts SET paper_return_requested = 1, last_seen_utc = ? WHERE id = ?`
+    ).run(nowUtcIso(), existing.id);
+
+    logAuditEvent({
+      examId: exam.id,
+      attemptId: existing.id,
+      studentId: existing.student_id,
+      eventType: 'PAPER_RETURN_REQUESTED',
+      details: 'Student signed back in after switching to paper; awaiting examiner decision to resume on PC.',
+    });
+
+    const updated = getAttemptById(existing.id)!;
+    broadcastAttemptUpdate(exam, existing.id);
+
+    res.json({
+      attemptId: existing.id,
+      sessionToken: pendingToken,
+      reentryPending: true,
+      attempt: enrichAttempt(exam, updated, nowMs),
+      server_time_utc: nowUtcIso(),
     });
     return;
   }
@@ -1048,11 +1088,14 @@ io.on('connection', (socket) => {
     if (attempt.status === 'SUBMITTED' || attempt.status === 'SWITCHED_TO_PAPER') return;
 
     const freezeTime = nowUtcIso();
-    const code = generatePaperVerificationCode(attempt.id, attempt.student_id, freezeTime);
+    const code = attempt.paper_verification_code || generatePaperVerificationCode(attempt.id, attempt.student_id, freezeTime);
 
     db.prepare(
       `UPDATE attempts
-       SET status = 'SWITCHED_TO_PAPER', paper_switched_at_utc = ?, paper_verification_code = ?
+       SET status = 'SWITCHED_TO_PAPER',
+           paper_switched_at_utc = ?,
+           paper_verification_code = ?,
+           paper_return_requested = 0
        WHERE id = ?`
     ).run(freezeTime, code, attempt.id);
 
@@ -1067,6 +1110,41 @@ io.on('connection', (socket) => {
     const exam = getExamById(attempt.exam_id)!;
     broadcastAttemptUpdate(exam, attempt.id);
     ack?.({ ok: true, paper_verification_code: code, paper_switched_at_utc: freezeTime });
+  });
+
+  socket.on('student:request_return_to_pc', ({ reason }: { reason?: string } = {}) => {
+    const attemptId = socket.data.attemptId as string | undefined;
+    if (!attemptId) return;
+    const attempt = getAttemptById(attemptId);
+    if (!attempt || attempt.status !== 'SWITCHED_TO_PAPER') return;
+
+    const pendingToken = pendingReentryTokens.get(attempt.id);
+    if (socket.data.studentToken !== attempt.session_token && socket.data.studentToken !== pendingToken) {
+      return;
+    }
+
+    db.prepare(`UPDATE attempts SET paper_return_requested = 1, last_seen_utc = ? WHERE id = ?`).run(
+      nowUtcIso(),
+      attempt.id
+    );
+
+    logAuditEvent({
+      examId: attempt.exam_id,
+      attemptId: attempt.id,
+      studentId: attempt.student_id,
+      eventType: 'PAPER_RETURN_REQUESTED',
+      details: reason?.trim() || 'Student requested examiner permission to switch back from paper to PC.',
+    });
+
+    const exam = getExamById(attempt.exam_id)!;
+    broadcastAttemptUpdate(exam, attempt.id);
+    io.to('examiners').emit('examiners:urgent_alert', {
+      exam_id: exam.id,
+      quiz_code: exam.quiz_code,
+      student_id: attempt.student_id,
+      type: 'PAPER_RETURN_REQUESTED',
+      message: `${attempt.student_id} (${exam.quiz_code}) requested to return from paper to PC.`,
+    });
   });
 
   socket.on('student:submit', (_payload: unknown, ack?: (r: { ok: boolean }) => void) => {
@@ -1240,11 +1318,14 @@ io.on('connection', (socket) => {
     if (!attempt || attempt.status === 'SUBMITTED' || attempt.status === 'SWITCHED_TO_PAPER') return;
 
     const freezeTime = nowUtcIso();
-    const code = generatePaperVerificationCode(attempt.id, attempt.student_id, freezeTime);
+    const code = attempt.paper_verification_code || generatePaperVerificationCode(attempt.id, attempt.student_id, freezeTime);
 
     db.prepare(
       `UPDATE attempts
-       SET status = 'SWITCHED_TO_PAPER', paper_switched_at_utc = ?, paper_verification_code = ?
+       SET status = 'SWITCHED_TO_PAPER',
+           paper_switched_at_utc = ?,
+           paper_verification_code = ?,
+           paper_return_requested = 0
        WHERE id = ?`
     ).run(freezeTime, code, attempt.id);
 
@@ -1259,6 +1340,74 @@ io.on('connection', (socket) => {
     const exam = getExamById(attempt.exam_id)!;
     broadcastAttemptUpdate(exam, attempt.id);
   });
+
+  socket.on(
+    'examiner:resume_from_paper',
+    ({
+      attemptId,
+      compensateElapsed = false,
+      bonusSeconds = 0,
+    }: {
+      attemptId: string;
+      compensateElapsed?: boolean;
+      bonusSeconds?: number;
+    }) => {
+      if (!socket.data.isExaminer) return;
+      const attempt = getAttemptById(attemptId);
+      if (!attempt || attempt.status !== 'SWITCHED_TO_PAPER') return;
+
+      const nowMs = Date.now();
+      const elapsedPaperSec =
+        compensateElapsed && attempt.paper_switched_at_utc
+          ? Math.max(0, Math.floor((nowMs - Date.parse(attempt.paper_switched_at_utc)) / 1000))
+          : 0;
+      const extraBonusSec = Math.max(0, Math.floor(Number(bonusSeconds) || 0));
+
+      const promotedToken = pendingReentryTokens.get(attempt.id) || attempt.session_token;
+      const hadPendingReentry = pendingReentryTokens.has(attempt.id);
+      pendingReentryTokens.delete(attempt.id);
+
+      const exam = getExamById(attempt.exam_id)!;
+      const nextStatus = isExamUnlocked(exam, nowMs) ? 'ACTIVE' : 'WAITING';
+
+      db.prepare(
+        `UPDATE attempts
+         SET session_token = ?,
+             status = ?,
+             paper_switched_at_utc = NULL,
+             paper_return_requested = 0,
+             paused_seconds = paused_seconds + ?,
+             bonus_seconds = bonus_seconds + ?,
+             is_online = 1,
+             last_seen_utc = ?
+         WHERE id = ?`
+      ).run(promotedToken, nextStatus, elapsedPaperSec, extraBonusSec, nowUtcIso(), attempt.id);
+
+      logAuditEvent({
+        examId: attempt.exam_id,
+        attemptId: attempt.id,
+        studentId: attempt.student_id,
+        eventType: 'RESUMED_ON_PC_FROM_PAPER',
+        details: `Examiner allowed student to return from paper to PC (${
+          compensateElapsed ? `compensated ${elapsedPaperSec}s paper duration` : 'kept original timer'
+        }${extraBonusSec > 0 ? `, +${extraBonusSec}s bonus` : ''}; paper code ${
+          attempt.paper_verification_code || 'N/A'
+        } retained).`,
+      });
+
+      if (hadPendingReentry) {
+        io.to(`attempt:${attempt.id}`).emit('reentry:approved', {
+          sessionToken: promotedToken,
+          server_time_utc: nowUtcIso(),
+        });
+      }
+      io.to(`attempt:${attempt.id}`).emit('paper:resumed_to_pc', {
+        sessionToken: promotedToken,
+        server_time_utc: nowUtcIso(),
+      });
+      broadcastAttemptUpdate(exam, attempt.id);
+    }
+  );
 
   socket.on('disconnect', () => {
     const attemptId = activeSocketToAttempt.get(socket.id);

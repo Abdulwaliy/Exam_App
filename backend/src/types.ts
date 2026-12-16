@@ -52,6 +52,7 @@ export interface AttemptRow {
   bonus_seconds: number;
   paper_switched_at_utc: string | null;
   paper_verification_code: string | null;
+  paper_return_requested: number; // 0 | 1
   submitted_at_utc: string | null;
   last_seen_utc: string;
 }

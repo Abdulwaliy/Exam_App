@@ -186,6 +186,75 @@ async function run() {
     assert.ok(stuAttempt.total_paused_seconds >= 1, 'Paused break must accumulate paused_seconds');
     console.log('6. Examiner break approval & per-student timer pause verified.');
 
+    // Switch to Paper -> Request Return to PC -> Examiner Decision to Resume on PC
+    await new Promise<void>((resolve) => {
+      studentSock.emit('student:switch_to_paper', { reason: 'Temporary Wi-Fi drop' }, () => resolve());
+    });
+    await sleep(200);
+
+    studentSock.emit('student:request_return_to_pc', { reason: 'Wi-Fi restored' });
+    await sleep(150);
+
+    const dashPaperRes = await fetch(`${BASE_URL}/api/examiner/exams/${neuroExam.id}/dashboard`, {
+      headers: { 'x-examiner-token': examinerToken },
+    });
+    const dashPaper = (await dashPaperRes.json()) as {
+      attempts: Array<{
+        id: string;
+        status: string;
+        paper_return_requested: boolean;
+        paper_verification_code: string | null;
+      }>;
+    };
+    const onPaperAttempt = dashPaper.attempts.find((a) => a.id === s2.attemptId)!;
+    assert.equal(onPaperAttempt.status, 'SWITCHED_TO_PAPER');
+    assert.equal(onPaperAttempt.paper_return_requested, true);
+    assert.ok(onPaperAttempt.paper_verification_code?.startsWith('PPR-'));
+
+    const resumedPromise = new Promise<void>((resolve) => {
+      studentSock.once('paper:resumed_to_pc', () => resolve());
+    });
+    examinerSock.emit('examiner:resume_from_paper', {
+      attemptId: s2.attemptId,
+      compensateElapsed: true,
+      bonusSeconds: 0,
+    });
+    await resumedPromise;
+    await sleep(150);
+
+    // Verify student is ACTIVE again and can sync new digital answers while retaining paper code history
+    await new Promise<void>((resolve, reject) => {
+      studentSock.emit(
+        'answer:sync',
+        {
+          attemptId: s2.attemptId,
+          updates: [
+            {
+              questionId: sessData.questions[1].id,
+              answerText: 'Resumed on PC: MUA captures high-frequency local spiking.',
+              clientUpdatedAt: new Date().toISOString(),
+              revision: 1,
+            },
+          ],
+        },
+        (ack: { ok: boolean }) => (ack.ok ? resolve() : reject(new Error('Post-paper sync failed')))
+      );
+    });
+
+    const dashResumedRes = await fetch(`${BASE_URL}/api/examiner/exams/${neuroExam.id}/dashboard`, {
+      headers: { 'x-examiner-token': examinerToken },
+    });
+    const dashResumed = (await dashResumedRes.json()) as {
+      attempts: Array<{ id: string; status: string; paper_verification_code: string | null }>;
+    };
+    const resumedAttempt = dashResumed.attempts.find((a) => a.id === s2.attemptId)!;
+    assert.equal(resumedAttempt.status, 'ACTIVE');
+    assert.ok(
+      resumedAttempt.paper_verification_code?.startsWith('PPR-'),
+      'Paper verification code must be retained for mixed script grading'
+    );
+    console.log('7. Switch to Paper -> Examiner decision to return student back to PC verified.');
+
     // SEB ConfigKeyHash anti-bypass enforcement test
     await fetch(`${BASE_URL}/api/examiner/exams/${neuroExam.id}/settings`, {
       method: 'PATCH',
@@ -215,7 +284,7 @@ async function run() {
       body: JSON.stringify({ studentId: 'STU-102', quizCode: 'NEURO-101' }),
     });
     assert.equal(allowedSebLogin.status, 200, 'Matching SEB ConfigKeyHash header must be allowed');
-    console.log('7. Safe Exam Browser ConfigKeyHash anti-bypass check verified.');
+    console.log('8. Safe Exam Browser ConfigKeyHash anti-bypass check verified.');
 
     examinerSock.disconnect();
     studentSock.disconnect();

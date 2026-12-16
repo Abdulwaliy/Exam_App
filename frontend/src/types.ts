@@ -30,6 +30,7 @@ export interface ExamSummary {
   alert_count?: number;
   break_requests?: number;
   reentry_requests?: number;
+  paper_return_requests?: number;
   offline_count?: number;
 }
 
@@ -61,6 +62,7 @@ export interface EnrichedAttempt {
   effective_end_utc: string;
   paper_switched_at_utc: string | null;
   paper_verification_code: string | null;
+  paper_return_requested?: boolean;
   submitted_at_utc: string | null;
   last_seen_utc: string;
 }
