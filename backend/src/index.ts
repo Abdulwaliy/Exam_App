@@ -423,6 +423,9 @@ app.get('/api/examiner/exams', requireExaminer, (_req, res) => {
       allowed_student_ids: JSON.parse(exam.allowed_student_ids || '[]') as string[],
       shuffle_questions: exam.shuffle_questions === 1,
       seb_required: exam.seb_required === 1,
+      manual_start: exam.manual_start === 1,
+      is_started: exam.is_started === 1,
+      duration_minutes: exam.duration_minutes,
       is_unlocked: isExamUnlocked(exam, nowMs),
       question_count: questionCount,
       student_count: attempts.length,
@@ -469,6 +472,9 @@ app.get('/api/examiner/exams/:examId/dashboard', requireExaminer, (req, res) => 
       allowed_student_ids: JSON.parse(exam.allowed_student_ids || '[]') as string[],
       shuffle_questions: exam.shuffle_questions === 1,
       seb_required: exam.seb_required === 1,
+      manual_start: exam.manual_start === 1,
+      is_started: exam.is_started === 1,
+      duration_minutes: exam.duration_minutes,
       is_unlocked: isExamUnlocked(exam, nowMs),
     },
     questions,
@@ -526,6 +532,8 @@ app.post('/api/examiner/exams', requireExaminer, (req, res) => {
       seb_required?: boolean;
       seb_config_key_hash?: string | null;
       room_pin?: string | null;
+      manual_start?: boolean;
+      duration_minutes?: number;
       questions?: Array<{
         prompt: string;
         question_type: 'ESSAY' | 'SHORT_ANSWER' | 'MCQ';
@@ -535,12 +543,22 @@ app.post('/api/examiner/exams', requireExaminer, (req, res) => {
       }>;
     };
 
-    if (!body.title || !body.quiz_code || !body.start_time_utc || !body.end_time_utc) {
+    const manualStart = Boolean(body.manual_start);
+    const durationMinutes = Math.max(1, Math.round(Number(body.duration_minutes) || 90));
+    const nowMs = Date.now();
+    const startUtc = manualStart
+      ? new Date(nowMs).toISOString()
+      : body.start_time_utc || '';
+    const endUtc = manualStart
+      ? new Date(nowMs + durationMinutes * 60_000).toISOString()
+      : body.end_time_utc || '';
+
+    if (!body.title || !body.quiz_code || (!manualStart && (!startUtc || !endUtc))) {
       res.status(400).json({ error: 'Title, Quiz Code, Start Time, and End Time are required.' });
       return;
     }
 
-    if (Date.parse(body.end_time_utc) <= Date.parse(body.start_time_utc)) {
+    if (!manualStart && Date.parse(endUtc) <= Date.parse(startUtc)) {
       res.status(400).json({ error: 'End time must be after start time.' });
       return;
     }
@@ -573,13 +591,15 @@ app.post('/api/examiner/exams', requireExaminer, (req, res) => {
       quiz_code: body.quiz_code,
       question_mode: mode,
       pdf_url: body.pdf_url ?? null,
-      start_time_utc: body.start_time_utc,
-      end_time_utc: body.end_time_utc,
+      start_time_utc: startUtc,
+      end_time_utc: endUtc,
       allowed_student_ids: body.allowed_student_ids ?? [],
       shuffle_questions: Boolean(body.shuffle_questions),
       seb_required: Boolean(body.seb_required),
       seb_config_key_hash: body.seb_config_key_hash ?? null,
       room_pin: body.room_pin ?? null,
+      manual_start: manualStart,
+      duration_minutes: durationMinutes,
       questions: finalQuestions,
     });
 
@@ -715,6 +735,87 @@ app.post('/api/examiner/exams/:examId/extend-time', requireExaminer, (req, res) 
     broadcastAttemptUpdate(updatedExam, attempt.id);
   }
   res.json({ ok: true, end_time_utc: nextEndIso });
+});
+
+// Examiner Manual Start ("Start Exam Now")
+app.post('/api/examiner/exams/:examId/start-now', requireExaminer, (req, res) => {
+  const exam = getExamById(req.params.examId);
+  if (!exam) {
+    res.status(404).json({ error: 'Exam not found.' });
+    return;
+  }
+
+  const nowMs = Date.now();
+  const startIso = new Date(nowMs).toISOString();
+  const durationMs = Math.max(1, exam.duration_minutes || 90) * 60_000;
+  const endIso = new Date(nowMs + durationMs).toISOString();
+
+  db.prepare(
+    `UPDATE exams SET is_started = 1, start_time_utc = ?, end_time_utc = ? WHERE id = ?`
+  ).run(startIso, endIso, exam.id);
+
+  unlockedExams.add(exam.id);
+  db.prepare(`UPDATE attempts SET status = 'ACTIVE' WHERE exam_id = ? AND status = 'WAITING'`).run(
+    exam.id
+  );
+
+  const audit = logAuditEvent({
+    examId: exam.id,
+    eventType: 'EXAM_MANUALLY_STARTED',
+    details: `Examiner started exam now (${exam.duration_minutes} minutes -> ends ${endIso}).`,
+  });
+  emitAuditEntry(exam.id, audit);
+
+  io.to(`exam:${exam.id}`).emit('exam:unlocked', {
+    exam_id: exam.id,
+    server_time_utc: startIso,
+  });
+
+  const updatedExam = getExamById(exam.id)!;
+  for (const attempt of getAttemptsForExam(exam.id)) {
+    broadcastAttemptUpdate(updatedExam, attempt.id);
+  }
+
+  res.json({ ok: true, start_time_utc: startIso, end_time_utc: endIso });
+});
+
+// Examiner Manual End ("End Exam Now")
+app.post('/api/examiner/exams/:examId/end-now', requireExaminer, (req, res) => {
+  const exam = getExamById(req.params.examId);
+  if (!exam) {
+    res.status(404).json({ error: 'Exam not found.' });
+    return;
+  }
+
+  const nowIso = nowUtcIso();
+  db.prepare(`UPDATE exams SET is_started = 1, end_time_utc = ? WHERE id = ?`).run(nowIso, exam.id);
+
+  const updatedExam = getExamById(exam.id)!;
+  const attempts = getAttemptsForExam(exam.id);
+
+  for (const attempt of attempts) {
+    if (attempt.status === 'SUBMITTED' || attempt.status === 'SWITCHED_TO_PAPER') continue;
+    db.prepare(
+      `UPDATE attempts
+       SET status = 'SUBMITTED', submitted_at_utc = ?, pause_started_at_utc = NULL
+       WHERE id = ?`
+    ).run(nowIso, attempt.id);
+
+    io.to(`attempt:${attempt.id}`).emit('attempt:auto_submitted', {
+      attempt_id: attempt.id,
+      submitted_at_utc: nowIso,
+    });
+    broadcastAttemptUpdate(updatedExam, attempt.id);
+  }
+
+  const audit = logAuditEvent({
+    examId: exam.id,
+    eventType: 'EXAM_MANUALLY_ENDED',
+    details: 'Examiner ended exam immediately and collected all active scripts.',
+  });
+  emitAuditEntry(exam.id, audit);
+
+  res.json({ ok: true, end_time_utc: nowIso });
 });
 
 // Delete Draft / Synthetic Exam
@@ -1072,7 +1173,7 @@ app.post('/api/student/login', (req, res) => {
   const existing = getAttemptByExamAndStudent(exam.id, normalizedStudentId);
 
   if (!existing) {
-    if (nowMs >= Date.parse(exam.end_time_utc)) {
+    if ((exam.manual_start === 0 || exam.is_started === 1) && nowMs >= Date.parse(exam.end_time_utc)) {
       res.status(403).json({ error: 'This examination has already ended.' });
       return;
     }
@@ -1260,6 +1361,9 @@ app.get('/api/student/session/:attemptId', (req, res) => {
       start_time_utc: exam.start_time_utc,
       end_time_utc: exam.end_time_utc,
       seb_required: exam.seb_required === 1,
+      manual_start: exam.manual_start === 1,
+      is_started: exam.is_started === 1,
+      duration_minutes: exam.duration_minutes,
     },
     attempt: enrichAttempt(exam, attempt, nowMs),
     reentryPending: isPendingCaller || attempt.status === 'REENTRY_PENDING',
@@ -1906,6 +2010,9 @@ setInterval(() => {
     }
 
     const attempts = getAttemptsForExam(exam.id);
+    if (exam.manual_start === 1 && exam.is_started === 0) {
+      continue;
+    }
     for (const attempt of attempts) {
       if (attempt.status === 'SUBMITTED' || attempt.status === 'SWITCHED_TO_PAPER') continue;
       // If student is currently offline before deadline, allow brief reconnection window before sealing if desired,

@@ -718,9 +718,10 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
   }
 
   // -------------------------------------------------------------------------
-  // 3. Waiting Room (Before Global Server Start Time)
+  // 3. Waiting Room (Before Global Server Start Time or Examiner Manual Start)
   // -------------------------------------------------------------------------
-  if (attempt.status === 'WAITING' || secondsUntilStart > 0) {
+  const waitingForManualStart = Boolean(exam.manual_start && !exam.is_started);
+  if (attempt.status === 'WAITING' || waitingForManualStart || secondsUntilStart > 0) {
     return (
       <div className="min-h-screen bg-slate-50 flex items-center justify-center p-6">
         <div className="max-w-lg w-full bg-white border border-slate-300 rounded-md p-8 text-center">
@@ -730,15 +731,37 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
           </div>
           <h1 className="text-xl font-bold text-slate-900 mb-2">{exam.title}</h1>
           <p className="text-sm text-slate-600 mb-6">
-            Signed in as <strong>{attempt.student_name}</strong> ({attempt.student_id}). Questions are
-            locked on the server and will appear automatically for everyone at the scheduled start time.
+            Signed in as <strong>{attempt.student_name}</strong> ({attempt.student_id}).{' '}
+            {waitingForManualStart
+              ? 'Please stay seated. Your examiner will start the exam once everyone is ready.'
+              : 'Questions are locked until the scheduled start time and will appear automatically for everyone.'}
           </p>
 
           <div className="py-5 px-4 bg-slate-900 text-white rounded-sm mb-5">
-            <div className="text-xs uppercase tracking-wider text-slate-300 mb-1">
-              Exam Starts In
-            </div>
-            <div className="text-4xl font-mono font-bold">{formatCountdown(secondsUntilStart)}</div>
+            {waitingForManualStart ? (
+              <>
+                <div className="text-xs uppercase tracking-wider text-slate-300 mb-1">
+                  Waiting Room
+                </div>
+                <div className="text-xl font-semibold">
+                  Waiting for Examiner to Start Exam...
+                </div>
+                {exam.duration_minutes && (
+                  <div className="text-xs text-slate-300 mt-1">
+                    Duration: {exam.duration_minutes} minutes once started
+                  </div>
+                )}
+              </>
+            ) : (
+              <>
+                <div className="text-xs uppercase tracking-wider text-slate-300 mb-1">
+                  Exam Starts In
+                </div>
+                <div className="text-4xl font-mono font-bold">
+                  {formatCountdown(secondsUntilStart)}
+                </div>
+              </>
+            )}
           </div>
 
           <div className="text-xs text-slate-500 mb-4">

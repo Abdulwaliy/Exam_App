@@ -58,6 +58,9 @@ export function initDatabase(): void {
       seb_required INTEGER NOT NULL DEFAULT 0,
       seb_config_key_hash TEXT,
       room_pin TEXT,
+      manual_start INTEGER NOT NULL DEFAULT 0,
+      is_started INTEGER NOT NULL DEFAULT 1,
+      duration_minutes INTEGER NOT NULL DEFAULT 90,
       created_at_utc TEXT NOT NULL
     );
 
@@ -137,6 +140,15 @@ export function initDatabase(): void {
   const examCols = db.prepare(`PRAGMA table_info(exams)`).all() as Array<{ name: string }>;
   if (!examCols.some((c) => c.name === 'room_pin')) {
     db.exec(`ALTER TABLE exams ADD COLUMN room_pin TEXT;`);
+  }
+  if (!examCols.some((c) => c.name === 'manual_start')) {
+    db.exec(`ALTER TABLE exams ADD COLUMN manual_start INTEGER NOT NULL DEFAULT 0;`);
+  }
+  if (!examCols.some((c) => c.name === 'is_started')) {
+    db.exec(`ALTER TABLE exams ADD COLUMN is_started INTEGER NOT NULL DEFAULT 1;`);
+  }
+  if (!examCols.some((c) => c.name === 'duration_minutes')) {
+    db.exec(`ALTER TABLE exams ADD COLUMN duration_minutes INTEGER NOT NULL DEFAULT 90;`);
   }
 
   const attemptCols = db.prepare(`PRAGMA table_info(attempts)`).all() as Array<{ name: string }>;
@@ -287,18 +299,24 @@ export function createExamWithQuestions(input: {
   seb_required?: boolean;
   seb_config_key_hash?: string | null;
   room_pin?: string | null;
+  manual_start?: boolean;
+  duration_minutes?: number;
   questions: ParsedQuestionInput[];
 }): ExamRow {
   const examId = crypto.randomUUID();
   const createdAt = nowUtcIso();
   const normalizedCode = input.quiz_code.trim().toUpperCase();
+  const manualStart = input.manual_start ? 1 : 0;
+  const isStarted = manualStart === 1 ? 0 : 1;
+  const durationMins = Math.max(1, Math.round(Number(input.duration_minutes) || 90));
 
   db.prepare(
     `INSERT INTO exams (
       id, title, course_code, quiz_code, question_mode, pdf_url,
       start_time_utc, end_time_utc, allowed_student_ids,
-      shuffle_questions, seb_required, seb_config_key_hash, room_pin, created_at_utc
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      shuffle_questions, seb_required, seb_config_key_hash, room_pin,
+      manual_start, is_started, duration_minutes, created_at_utc
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
   ).run(
     examId,
     input.title.trim(),
@@ -313,6 +331,9 @@ export function createExamWithQuestions(input: {
     input.seb_required ? 1 : 0,
     input.seb_config_key_hash?.trim() || null,
     input.room_pin?.trim() || null,
+    manualStart,
+    isStarted,
+    durationMins,
     createdAt
   );
 

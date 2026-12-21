@@ -24,6 +24,9 @@ export interface ExamSummary {
   seb_required: boolean;
   seb_config_key_hash?: string | null;
   room_pin?: string | null;
+  manual_start?: boolean;
+  is_started?: boolean;
+  duration_minutes?: number;
   is_unlocked?: boolean;
   question_count?: number;
   student_count?: number;

@@ -6,6 +6,9 @@ export function nowUtcIso(): string {
 }
 
 export function isExamUnlocked(exam: ExamRow, nowMs: number = Date.now()): boolean {
+  if (exam.manual_start === 1) {
+    return exam.is_started === 1 && nowMs >= Date.parse(exam.start_time_utc);
+  }
   return nowMs >= Date.parse(exam.start_time_utc);
 }
 

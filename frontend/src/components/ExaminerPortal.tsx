@@ -82,6 +82,8 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
       .toISOString()
       .slice(0, 16)
   );
+  const [newManualStart, setNewManualStart] = useState(false);
+  const [newDurationMins, setNewDurationMins] = useState(90);
   const [newRosterText, setNewRosterText] = useState('');
   const [newShuffle, setNewShuffle] = useState(true);
   const [newSebRequired, setNewSebRequired] = useState(false);
@@ -331,6 +333,33 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
     await loadExamDashboard(token, dashboard.exam.id);
   };
 
+  const handleStartExamNow = async () => {
+    if (!token || !dashboard) return;
+    await apiFetch(`/api/examiner/exams/${dashboard.exam.id}/start-now`, {
+      method: 'POST',
+      headers: { 'x-examiner-token': token },
+    });
+    await loadExamDashboard(token, dashboard.exam.id);
+    await loadExamsList(token);
+  };
+
+  const handleEndExamNow = async () => {
+    if (!token || !dashboard) return;
+    if (
+      !window.confirm(
+        `End "${dashboard.exam.title}" right now and submit all active student scripts?`
+      )
+    ) {
+      return;
+    }
+    await apiFetch(`/api/examiner/exams/${dashboard.exam.id}/end-now`, {
+      method: 'POST',
+      headers: { 'x-examiner-token': token },
+    });
+    await loadExamDashboard(token, dashboard.exam.id);
+    await loadExamsList(token);
+  };
+
   const handleSaveSettings = async (params: {
     seb_required?: boolean;
     seb_config_key_hash?: string | null;
@@ -459,8 +488,10 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
           question_mode,
           pdf_url: newPdfUrl,
           pdf_answer_boxes: newPdfBoxes,
-          start_time_utc: new Date(newStartLocal).toISOString(),
-          end_time_utc: new Date(newEndLocal).toISOString(),
+          start_time_utc: newManualStart ? undefined : new Date(newStartLocal).toISOString(),
+          end_time_utc: newManualStart ? undefined : new Date(newEndLocal).toISOString(),
+          manual_start: newManualStart,
+          duration_minutes: newDurationMins,
           allowed_student_ids: allowedIds,
           shuffle_questions: newShuffle,
           seb_required: newSebRequired,
@@ -711,14 +742,40 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                 </div>
                 <h2 className="text-lg font-bold text-slate-900 mt-1">{dashboard.exam.title}</h2>
                 <div className="text-xs text-slate-600">
-                  Scheduled Window: {new Date(dashboard.exam.start_time_utc).toLocaleString()} &rarr;{' '}
-                  {new Date(dashboard.exam.end_time_utc).toLocaleString()} &bull;{' '}
-                  <strong>Headcount:</strong> {dashboard.attempts.length} signed in ({distinctIps}{' '}
-                  network connection{distinctIps === 1 ? '' : 's'})
+                  {dashboard.exam.manual_start && !dashboard.exam.is_started ? (
+                    <span className="text-amber-800 font-semibold">
+                      Waiting for Examiner to Start ({dashboard.exam.duration_minutes || 90} min)
+                    </span>
+                  ) : (
+                    <>
+                      Scheduled Window: {new Date(dashboard.exam.start_time_utc).toLocaleString()}{' '}
+                      &rarr; {new Date(dashboard.exam.end_time_utc).toLocaleString()}
+                    </>
+                  )}{' '}
+                  &bull; <strong>Headcount:</strong> {dashboard.attempts.length} signed in (
+                  {distinctIps} network connection{distinctIps === 1 ? '' : 's'})
                 </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
+                {dashboard.exam.manual_start && !dashboard.exam.is_started ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleStartExamNow()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold rounded-sm cursor-pointer"
+                  >
+                    <PlayCircle className="w-4 h-4" />
+                    Start Exam Now
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => void handleEndExamNow()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 border border-red-400 text-red-800 hover:bg-red-50 text-xs font-medium rounded-sm cursor-pointer"
+                  >
+                    End Exam Now
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => void handleExtendTime(5)}
@@ -1528,31 +1585,84 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                     className="w-full px-3 py-2 border border-slate-300 rounded-sm text-sm font-mono uppercase"
                   />
                 </div>
-                <div>
+                <div className="md:col-span-2">
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Exam Start Time *
+                    How Should This Exam Start?
                   </label>
-                  <input
-                    type="datetime-local"
-                    required
-                    value={newStartLocal}
-                    onChange={(e) => setNewStartLocal(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-sm text-sm"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Exam End Time *
-                  </label>
-                  <input
-                    type="datetime-local"
-                    required
-                    value={newEndLocal}
-                    onChange={(e) => setNewEndLocal(e.target.value)}
-                    className="w-full px-3 py-2 border border-slate-300 rounded-sm text-sm"
-                  />
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setNewManualStart(false)}
+                      className={`px-3 py-2 text-xs font-semibold border rounded-sm text-left cursor-pointer ${
+                        !newManualStart
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-slate-50 text-slate-800 border-slate-300'
+                      }`}
+                    >
+                      Scheduled Clock Time
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setNewManualStart(true)}
+                      className={`px-3 py-2 text-xs font-semibold border rounded-sm text-left cursor-pointer ${
+                        newManualStart
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-slate-50 text-slate-800 border-slate-300'
+                      }`}
+                    >
+                      Examiner Starts Manually
+                    </button>
+                  </div>
                 </div>
               </div>
+
+              {newManualStart ? (
+                <div className="p-3 bg-slate-50 border border-slate-300 rounded-sm flex flex-wrap items-center justify-between gap-3">
+                  <div className="text-xs text-slate-700">
+                    Students wait in the Waiting Room until you click <strong>Start Exam Now</strong>.
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <label className="text-xs font-semibold text-slate-700">
+                      Duration (minutes):
+                    </label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={600}
+                      value={newDurationMins}
+                      onChange={(e) => setNewDurationMins(Number(e.target.value) || 90)}
+                      className="w-24 px-3 py-1.5 border border-slate-300 bg-white rounded-sm text-sm"
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Exam Start Time *
+                    </label>
+                    <input
+                      type="datetime-local"
+                      required
+                      value={newStartLocal}
+                      onChange={(e) => setNewStartLocal(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-sm text-sm"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-xs font-semibold text-slate-700 mb-1">
+                      Exam End Time *
+                    </label>
+                    <input
+                      type="datetime-local"
+                      required
+                      value={newEndLocal}
+                      onChange={(e) => setNewEndLocal(e.target.value)}
+                      className="w-full px-3 py-2 border border-slate-300 rounded-sm text-sm"
+                    />
+                  </div>
+                </div>
+              )}
 
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1.5">

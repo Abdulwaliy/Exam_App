@@ -24,6 +24,9 @@ export interface ExamRow {
   seb_required: number; // 0 | 1
   seb_config_key_hash: string | null;
   room_pin: string | null;
+  manual_start: number; // 0 | 1
+  is_started: number; // 0 | 1
+  duration_minutes: number;
   created_at_utc: string;
 }
 

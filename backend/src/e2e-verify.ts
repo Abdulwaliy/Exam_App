@@ -315,9 +315,84 @@ async function run() {
     assert.ok(singleScriptHtml.includes('Includes Partial Paper Segment'));
     console.log('10. Cryptographic SHA-256 audit hash chain & single-student script export verified.');
 
+    // 11. Examiner Manual Start ("Start Exam Now") & Manual End ("End Exam Now")
+    const manualCreateRes = await fetch(`${BASE_URL}/api/examiner/exams`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-examiner-token': examinerToken,
+      },
+      body: JSON.stringify({
+        title: 'Manual Start Exam Test',
+        course_code: 'MAN-101',
+        quiz_code: 'MANUAL-101',
+        manual_start: true,
+        duration_minutes: 45,
+        questions: [
+          { prompt: 'Explain manual start.', question_type: 'ESSAY', marks: 10 },
+        ],
+      }),
+    });
+    assert.equal(manualCreateRes.status, 201);
+    const { exam: manualExam } = (await manualCreateRes.json()) as { exam: { id: string } };
+
+    const mStuLogin = await fetch(`${BASE_URL}/api/student/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ studentId: 'STU-201', quizCode: 'MANUAL-101' }),
+    });
+    assert.equal(mStuLogin.status, 200);
+    const mStu = (await mStuLogin.json()) as {
+      attemptId: string;
+      sessionToken: string;
+      attempt: { status: string };
+    };
+    assert.equal(mStu.attempt.status, 'WAITING');
+
+    // Before examiner clicks Start Exam Now, student receives 0 questions
+    const mSessBefore = await fetch(`${BASE_URL}/api/student/session/${mStu.attemptId}`, {
+      headers: { 'x-student-token': mStu.sessionToken },
+    });
+    const mSessBeforeJson = (await mSessBefore.json()) as { questions: unknown[] };
+    assert.equal(mSessBeforeJson.questions.length, 0, 'Questions must stay hidden before manual start');
+
+    const mSock = io(BASE_URL, { transports: ['websocket'] });
+    await new Promise<void>((res) => mSock.on('connect', () => res()));
+    mSock.emit('student:join', { attemptId: mStu.attemptId, token: mStu.sessionToken });
+    await sleep(100);
+
+    const unlockedPromise = new Promise<void>((res) => mSock.once('exam:unlocked', () => res()));
+    const startNowRes = await fetch(`${BASE_URL}/api/examiner/exams/${manualExam.id}/start-now`, {
+      method: 'POST',
+      headers: { 'x-examiner-token': examinerToken },
+    });
+    assert.equal(startNowRes.status, 200);
+    await unlockedPromise;
+
+    const mSessAfter = await fetch(`${BASE_URL}/api/student/session/${mStu.attemptId}`, {
+      headers: { 'x-student-token': mStu.sessionToken },
+    });
+    const mSessAfterJson = (await mSessAfter.json()) as { questions: unknown[]; attempt: { status: string } };
+    assert.equal(mSessAfterJson.attempt.status, 'ACTIVE');
+    assert.equal(mSessAfterJson.questions.length, 1);
+
+    const endNowRes = await fetch(`${BASE_URL}/api/examiner/exams/${manualExam.id}/end-now`, {
+      method: 'POST',
+      headers: { 'x-examiner-token': examinerToken },
+    });
+    assert.equal(endNowRes.status, 200);
+
+    const mSessEnded = await fetch(`${BASE_URL}/api/student/session/${mStu.attemptId}`, {
+      headers: { 'x-student-token': mStu.sessionToken },
+    });
+    const mSessEndedJson = (await mSessEnded.json()) as { attempt: { status: string } };
+    assert.equal(mSessEndedJson.attempt.status, 'SUBMITTED');
+    mSock.disconnect();
+    console.log('11. Examiner Manual Start ("Start Exam Now") & Manual End ("End Exam Now") verified.');
+
     examinerSock.disconnect();
     studentSock.disconnect();
-    console.log('ALL 10 WEEK 1 + WEEK 2 E2E VERIFICATION CHECKS PASSED!');
+    console.log('ALL 11 WEEK 1 + WEEK 2 E2E VERIFICATION CHECKS PASSED!');
   } finally {
     const exited = new Promise<void>((resolve) => proc.once('exit', () => resolve()));
     proc.kill();
