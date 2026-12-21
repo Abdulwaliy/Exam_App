@@ -53,7 +53,7 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
   const [selectedExamId, setSelectedExamId] = useState<string | null>(null);
   const [dashboard, setDashboard] = useState<DashboardPayload | null>(null);
   const [selectedAttemptId, setSelectedAttemptId] = useState<string | null>(null);
-  const [activeSubTab, setActiveSubTab] = useState<'students' | 'audit' | 'settings'>('students');
+  const [activeSubTab, setActiveSubTab] = useState<'students' | 'questions' | 'audit' | 'settings'>('students');
   const [allowBreakWindowClose, setAllowBreakWindowClose] = useState(false);
 
   // Audit filter states
@@ -867,6 +867,17 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
             </button>
             <button
               type="button"
+              onClick={() => setActiveSubTab('questions')}
+              className={`px-4 py-2 text-xs font-semibold border-b-2 cursor-pointer ${
+                activeSubTab === 'questions'
+                  ? 'border-slate-900 text-slate-900'
+                  : 'border-transparent text-slate-600'
+              }`}
+            >
+              Questions ({dashboard.questions.length})
+            </button>
+            <button
+              type="button"
               onClick={() => setActiveSubTab('audit')}
               className={`px-4 py-2 text-xs font-semibold border-b-2 cursor-pointer ${
                 activeSubTab === 'audit'
@@ -1298,7 +1309,88 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
             </div>
           )}
 
-          {/* SUB-TAB 2: Cryptographic SHA-256 Hash-Chained Audit Log */}
+          {/* SUB-TAB 2: Examiner Questions Preview (Before, During & After Exam) */}
+          {activeSubTab === 'questions' && (
+            <div className="space-y-4">
+              {dashboard.exam.question_mode === 'PDF_SPLIT' && dashboard.exam.pdf_url && (
+                <div className="bg-white border border-slate-300 rounded-md overflow-hidden">
+                  <div className="px-4 py-2.5 bg-slate-100 border-b border-slate-300 flex items-center justify-between text-xs font-semibold text-slate-800">
+                    <span>Uploaded Exam Paper (PDF)</span>
+                    <a
+                      href={`${API_BASE}${dashboard.exam.pdf_url}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="underline text-slate-700 hover:text-slate-950"
+                    >
+                      Open PDF in New Tab
+                    </a>
+                  </div>
+                  <iframe
+                    title="Examiner PDF Preview"
+                    src={`${API_BASE}${dashboard.exam.pdf_url}`}
+                    className="w-full h-[520px]"
+                  />
+                </div>
+              )}
+
+              <div className="bg-white border border-slate-300 rounded-md p-5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 pb-3">
+                  <h3 className="text-sm font-bold text-slate-900">
+                    Exam Questions ({dashboard.questions.length})
+                  </h3>
+                  <span className="text-xs font-mono text-slate-600">
+                    Total Marks: {dashboard.questions.reduce((sum, q) => sum + q.marks, 0)} pts
+                  </span>
+                </div>
+
+                {dashboard.questions.map((q) => (
+                  <div key={q.id} className="border border-slate-200 rounded-sm p-4 space-y-2 bg-slate-50">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-mono uppercase tracking-wider text-slate-600">
+                        Question {q.order_index} &bull;{' '}
+                        {q.question_type === 'MCQ'
+                          ? 'Multiple Choice'
+                          : q.question_type === 'SHORT_ANSWER'
+                          ? 'Short Answer'
+                          : 'Long Essay'}
+                      </span>
+                      <span className="text-xs font-semibold px-2 py-0.5 bg-white border border-slate-300 rounded-sm">
+                        {q.marks} Marks
+                      </span>
+                    </div>
+
+                    <div className="text-sm text-slate-900 font-medium whitespace-pre-wrap">
+                      {q.prompt}
+                    </div>
+
+                    {q.question_type === 'MCQ' && q.options.length > 0 && (
+                      <div className="space-y-1 pt-1">
+                        {q.options.map((opt) => {
+                          const isCorrect =
+                            q.correct_option &&
+                            opt.trim().toLowerCase() === q.correct_option.trim().toLowerCase();
+                          return (
+                            <div
+                              key={opt}
+                              className={`text-xs px-3 py-1.5 rounded-sm border ${
+                                isCorrect
+                                  ? 'bg-emerald-50 border-emerald-400 text-emerald-950 font-semibold'
+                                  : 'bg-white border-slate-200 text-slate-700'
+                              }`}
+                            >
+                              {opt} {isCorrect ? ' (Correct Answer)' : ''}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {/* SUB-TAB 3: Activity & Security Log */}
           {activeSubTab === 'audit' && (
             <div className="space-y-3">
               <div className="bg-white border border-slate-300 rounded-md p-3.5 flex flex-wrap items-center justify-between gap-3">
