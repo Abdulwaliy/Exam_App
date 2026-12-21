@@ -542,8 +542,8 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
         <div className="max-w-md w-full mx-auto bg-white border border-slate-300 rounded-md p-7">
           <h1 className="text-xl font-bold text-slate-900 mb-1">Examiner Sign-In</h1>
           <p className="text-sm text-slate-600 mb-5">
-            Sign in to upload exams, generate Safe Exam Browser lockdown files, display Whiteboard Room
-            PINs, monitor live student scripts, and export graded scripts.
+            Sign in to upload exams, download locked-down exam files, display Classroom PINs, watch
+            student answers live, and export graded scripts.
           </p>
 
           {authError && (
@@ -579,7 +579,7 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
         </div>
 
         <div className="text-center text-xs text-slate-500">
-          HMAC-Signed Examiner Auth &bull; SHA-256 Hash-Chained Audit Log
+          Secure Examiner Access &bull; Complete Exam Activity Record
         </div>
       </div>
     );
@@ -596,7 +596,7 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
           <div>
             <div className="font-bold text-sm">Examiner Live Control Center</div>
             <div className="text-xs text-slate-400 font-mono">
-              Server UTC: {new Date(authoritativeNowMs).toISOString().slice(0, 19).replace('T', ' ')}Z
+              Official Exam Clock: {new Date(authoritativeNowMs).toLocaleTimeString()}
             </div>
           </div>
         </div>
@@ -696,11 +696,11 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                   </span>
                   <span className="text-xs text-slate-500 font-mono">
                     {dashboard.exam.course_code} &bull; {dashboard.questions.length} Questions &bull;{' '}
-                    {dashboard.exam.question_mode === 'PDF_SPLIT' ? 'Split-Screen PDF' : 'Structured'}
+                    {dashboard.exam.question_mode === 'PDF_SPLIT' ? 'PDF Side-by-Side' : 'Typed Questions'}
                   </span>
                   {dashboard.exam.seb_required && (
                     <span className="px-2 py-0.5 bg-emerald-100 border border-emerald-400 text-emerald-900 text-xs font-medium rounded-sm">
-                      SEB Lockdown Active
+                      Exam Browser Lock Active
                     </span>
                   )}
                   {dashboard.exam.shuffle_questions && (
@@ -713,8 +713,8 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                 <div className="text-xs text-slate-600">
                   Scheduled Window: {new Date(dashboard.exam.start_time_utc).toLocaleString()} &rarr;{' '}
                   {new Date(dashboard.exam.end_time_utc).toLocaleString()} &bull;{' '}
-                  <strong>Headcount:</strong> {dashboard.attempts.length} logged in ({distinctIps}{' '}
-                  distinct IP{distinctIps === 1 ? '' : 's'})
+                  <strong>Headcount:</strong> {dashboard.attempts.length} signed in ({distinctIps}{' '}
+                  network connection{distinctIps === 1 ? '' : 's'})
                 </div>
               </div>
 
@@ -726,7 +726,7 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                   title="Extend global end time by 5 minutes"
                 >
                   <Clock className="w-3.5 h-3.5" />
-                  +5m Class
+                  +5 min (Whole Class)
                 </button>
                 <button
                   type="button"
@@ -764,7 +764,7 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
               <div className="flex items-center gap-2">
                 <KeyRound className="w-4 h-4 text-slate-700" />
                 <span className="font-semibold text-slate-800">
-                  Live Whiteboard Classroom PIN (Anti-Remote Login):
+                  Classroom PIN (Write on Board — Stops Remote Logins):
                 </span>
                 {dashboard.exam.room_pin ? (
                   <span className="px-2.5 py-0.5 bg-amber-100 border border-amber-400 text-amber-950 font-mono font-bold text-sm rounded-sm tracking-widest">
@@ -817,7 +817,7 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                   : 'border-transparent text-slate-600'
               }`}
             >
-              Cryptographic Audit Chain ({dashboard.auditLogs.length})
+              Activity &amp; Security Log ({dashboard.auditLogs.length})
             </button>
             <button
               type="button"
@@ -828,7 +828,7 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                   : 'border-transparent text-slate-600'
               }`}
             >
-              SEB Generator &amp; Exam Settings
+              Exam Lock &amp; Settings
             </button>
           </div>
 
@@ -902,7 +902,7 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                             {(a.security_flags || 0) > 0 && (
                               <span
                                 className="text-[10px] font-mono px-1.5 py-0.5 rounded-sm bg-red-600 text-white font-bold"
-                                title="Security alerts recorded (focus loss, clipboard block, or burst)"
+                                title="Alerts recorded (leaving exam window, copy/paste attempt, or sudden text jump)"
                               >
                                 ! {a.security_flags}
                               </span>
@@ -925,7 +925,7 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                               }`}
                             >
                               {a.status === 'SWITCHED_TO_PAPER' && a.paper_return_requested
-                                ? 'PAPER → PC REQ'
+                                ? 'WANTS COMPUTER'
                                 : a.status}
                             </span>
                           </div>
@@ -937,8 +937,8 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                           }`}
                         >
                           <span>
-                            Answered: {studentAnswers.length}/{dashboard.questions.length} &bull; IP:{' '}
-                            <span className="font-mono">{a.client_ip || 'local'}</span>
+                            Answered: {studentAnswers.length}/{dashboard.questions.length} &bull;{' '}
+                            Network: <span className="font-mono">{a.client_ip || 'local'}</span>
                           </span>
                           <span className="font-mono">
                             {a.status === 'SUBMITTED'
@@ -971,8 +971,8 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                             >
                               {selectedAttempt.is_online ? 'Online (Live Sync)' : 'Offline'}
                             </strong>{' '}
-                            &bull; IP: <code className="font-mono">{selectedAttempt.client_ip}</code>{' '}
-                            &bull; Security Flags:{' '}
+                            &bull; Network: <code className="font-mono">{selectedAttempt.client_ip}</code>{' '}
+                            &bull; Alerts:{' '}
                             <strong
                               className={
                                 (selectedAttempt.security_flags || 0) > 0
@@ -999,7 +999,7 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                             onClick={() => void handleExtendTime(5, selectedAttempt.id)}
                             className="px-2.5 py-1 border border-slate-300 hover:bg-slate-100 text-xs font-medium rounded-sm cursor-pointer"
                           >
-                            +5m Student
+                            +5 min (Student)
                           </button>
                           <a
                             href={`${API_BASE}/api/examiner/exams/${dashboard.exam.id}/export-scripts?attemptId=${encodeURIComponent(
@@ -1186,7 +1186,7 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
 
                             {ans && (
                               <div className="text-[11px] text-slate-400 font-mono">
-                                Revision #{ans.revision} &bull; Last synced:{' '}
+                                Saved version #{ans.revision} &bull; Received at{' '}
                                 {new Date(ans.server_updated_at).toLocaleTimeString()}
                               </div>
                             )}
@@ -1249,13 +1249,13 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                   {dashboard.auditVerification?.valid !== false ? (
                     <span className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-emerald-50 border border-emerald-400 text-emerald-900 font-semibold rounded-sm">
                       <ShieldCheck className="w-4 h-4 text-emerald-700" />
-                      SHA-256 Hash Chain Verified ({dashboard.auditVerification?.checkedCount ?? dashboard.auditLogs.length}{' '}
-                      linked events)
+                      Activity Record Verified — No Tampering ({dashboard.auditVerification?.checkedCount ?? dashboard.auditLogs.length}{' '}
+                      events)
                     </span>
                   ) : (
                     <span className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-red-50 border border-red-400 text-red-900 font-semibold rounded-sm">
                       <ShieldAlert className="w-4 h-4 text-red-700" />
-                      Chain Mismatch at ID #{dashboard.auditVerification.brokenAtId}
+                      Record Verification Warning at #{dashboard.auditVerification.brokenAtId}
                     </span>
                   )}
 
@@ -1296,7 +1296,7 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-slate-900 text-white text-xs font-medium rounded-sm"
                 >
                   <Download className="w-3.5 h-3.5" />
-                  Export Audit Chain (.csv)
+                  Download Activity Log (.csv)
                 </a>
               </div>
 
@@ -1304,11 +1304,11 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                 <table className="w-full text-left text-xs border-collapse">
                   <thead>
                     <tr className="bg-slate-100 border-b border-slate-300 text-slate-800">
-                      <th className="p-3 font-semibold">Server Time (UTC)</th>
+                      <th className="p-3 font-semibold">Time</th>
                       <th className="p-3 font-semibold">Student ID</th>
-                      <th className="p-3 font-semibold">Event Type</th>
+                      <th className="p-3 font-semibold">Activity</th>
                       <th className="p-3 font-semibold">Details</th>
-                      <th className="p-3 font-semibold">SHA-256 Chain Hash</th>
+                      <th className="p-3 font-semibold">Verification Code</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1343,13 +1343,13 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
               <div className="bg-white border border-slate-300 rounded-md p-6 space-y-4">
                 <h3 className="text-base font-bold text-slate-900">
-                  1-Click Safe Exam Browser (<code>.seb</code>) Lockdown File
+                  1-Click Exam Lock File (for Safe Exam Browser)
                 </h3>
                 <p className="text-sm text-slate-600">
-                  Generate a cross-platform <code>.seb</code> file (compatible with both{' '}
-                  <strong>Windows and macOS</strong>) pre-configured with fullscreen kiosk mode,
-                  no-close window, anti-VM, anti-screen-share, single-monitor enforcement, private
-                  clipboard, disabled voice/AI assistants, and your server's Quit URL.
+                  Download a ready-to-use lock file for both <strong>Windows and Mac</strong>{' '}
+                  laptops. When students open it, their screen locks into the exam—blocking other
+                  websites, apps, virtual machines, screen sharing, extra monitors, voice assistants,
+                  and closing the window until the exam ends.
                 </p>
 
                 <div className="flex flex-wrap gap-2">
@@ -1363,7 +1363,7 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                     className="inline-flex items-center gap-2 px-4 py-2 bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold rounded-sm"
                   >
                     <Download className="w-4 h-4" />
-                    Generate &amp; Download {dashboard.exam.quiz_code}_lockdown.seb
+                    Download Exam Lock File ({dashboard.exam.quiz_code}_lockdown.seb)
                   </a>
                 </div>
 
@@ -1385,7 +1385,7 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
 
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Expected SEB ConfigKeyHash (Auto-filled on Generate, or paste from SEB Config Tool)
+                    Exam Lock Verification Key (Auto-filled when you download above)
                   </label>
                   <div className="flex gap-2">
                     <input
@@ -1393,7 +1393,7 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                       key={dashboard.exam.seb_config_key_hash || 'empty'}
                       defaultValue={dashboard.exam.seb_config_key_hash || ''}
                       id="seb-hash-input"
-                      placeholder="64-character SHA-256 ConfigKeyHash (or leave blank for SEB agent check)"
+                      placeholder="Optional — leave blank to simply require Safe Exam Browser"
                       className="flex-1 px-3 py-2 border border-slate-300 rounded-sm text-xs font-mono"
                     />
                     <button
@@ -1407,7 +1407,7 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                       }}
                       className="px-4 py-2 bg-slate-900 text-white text-xs font-semibold rounded-sm cursor-pointer"
                     >
-                      Save Hash
+                      Save Key
                     </button>
                   </div>
                 </div>
@@ -1431,16 +1431,16 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                     </span>
                   </label>
                   <p className="text-xs text-slate-600">
-                    Each student receives a deterministic personal question/option ordering so
-                    neighbors cannot copy option letters across screens, while MCQ auto-grading still
-                    matches exact answers accurately.
+                    Each student gets questions and multiple-choice options in a different order so
+                    neighbors cannot copy answers across screens, while multiple-choice grading still
+                    scores accurately.
                   </p>
                 </div>
 
                 <div className="pt-4 border-t border-slate-200">
-                  <div className="text-xs font-semibold text-red-800 mb-1">Danger Zone</div>
+                  <div className="text-xs font-semibold text-red-800 mb-1">Remove Exam</div>
                   <p className="text-xs text-slate-600 mb-3">
-                    Remove synthetic or practice exams before conducting your official examination.
+                    Remove practice exams before conducting your official examination.
                   </p>
                   <button
                     type="button"
@@ -1530,7 +1530,7 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Fixed Global Start Time *
+                    Exam Start Time *
                   </label>
                   <input
                     type="datetime-local"
@@ -1542,7 +1542,7 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
-                    Fixed Global End Time *
+                    Exam End Time *
                   </label>
                   <input
                     type="datetime-local"
@@ -1561,9 +1561,9 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
                   {(
                     [
-                      ['BUILDER', '1. Built-In Exam Builder'],
-                      ['DOCX_CSV', '2. Bulk Upload Word (.docx) / CSV'],
-                      ['PDF_SPLIT', '3. Split-Screen Exam PDF'],
+                      ['BUILDER', '1. Type Questions Here'],
+                      ['DOCX_CSV', '2. Upload Word (.docx) or Spreadsheet (.csv)'],
+                      ['PDF_SPLIT', '3. Upload Exam PDF (Side-by-Side)'],
                     ] as const
                   ).map(([key, label]) => (
                     <button
@@ -1810,7 +1810,7 @@ export const ExaminerPortal: React.FC<{ onSwitchToStudent: () => void }> = ({
                       type="text"
                       value={newSebHash}
                       onChange={(e) => setNewSebHash(e.target.value)}
-                      placeholder="Optional SEB ConfigKeyHash"
+                      placeholder="Optional Exam Lock Verification Key"
                       className="w-full px-2 py-1 border border-slate-300 rounded-sm font-mono text-xs"
                     />
                   )}

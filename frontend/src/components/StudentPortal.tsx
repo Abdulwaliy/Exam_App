@@ -434,7 +434,7 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
         e.preventDefault();
         e.stopPropagation();
         showSecurityWarning(
-          'Browser print, save, and developer shortcuts are prohibited.',
+          'Printing, saving, and browser shortcuts are disabled during the exam.',
           'RESTRICTED_SHORTCUT_BLOCKED',
           `Blocked restricted shortcut (${e.key}).`
         );
@@ -541,7 +541,7 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
         <div className="flex justify-between items-center max-w-5xl w-full mx-auto">
           <div className="flex items-center gap-2 text-slate-900 font-semibold text-lg">
             <Lock className="w-5 h-5 text-slate-700" />
-            <span>Secure Examination Client</span>
+            <span>Exam Portal</span>
           </div>
           <div className="flex items-center gap-4">
             <button
@@ -557,7 +557,7 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
               title="Close Safe Exam Browser before starting an exam"
             >
               <LogOut className="w-3.5 h-3.5" />
-              Exit SEB
+              Close Exam Browser
             </a>
           </div>
         </div>
@@ -633,7 +633,7 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
             </div>
 
             <p className="text-xs text-slate-500">
-              Demo synthetic codes: <code className="bg-slate-100 px-1">NEURO-101</code> or{' '}
+              Practice exam codes: <code className="bg-slate-100 px-1">NEURO-101</code> or{' '}
               <code className="bg-slate-100 px-1">CS-204</code>
             </p>
 
@@ -648,7 +648,7 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
         </div>
 
         <div className="text-center text-xs text-slate-500">
-          Safe Exam Browser Compatible (Windows &amp; macOS) &bull; AES-GCM Encrypted Offline Storage
+          Works on Windows &amp; Mac &bull; Answers auto-save safely even if Wi-Fi drops
         </div>
       </div>
     );
@@ -736,7 +736,7 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
 
           <div className="py-5 px-4 bg-slate-900 text-white rounded-sm mb-5">
             <div className="text-xs uppercase tracking-wider text-slate-300 mb-1">
-              Exam Unlocks In (Server Clock)
+              Exam Starts In
             </div>
             <div className="text-4xl font-mono font-bold">{formatCountdown(secondsUntilStart)}</div>
           </div>
@@ -822,13 +822,16 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
               <strong>Paper Verification Code:</strong> {attempt.paper_verification_code || 'PENDING'}
             </div>
             <div>
-              <strong>Frozen At (UTC):</strong> {attempt.paper_switched_at_utc}
+              <strong>Frozen At:</strong>{' '}
+              {attempt.paper_switched_at_utc
+                ? new Date(attempt.paper_switched_at_utc).toLocaleString()
+                : 'Recorded'}
             </div>
             <div>
-              <strong>Sync Status:</strong>{' '}
+              <strong>Save Status:</strong>{' '}
               {unsyncedCount === 0
-                ? 'All digital answers synced to Examiner Dashboard'
-                : `${unsyncedCount} encrypted answer(s) saved locally — will auto-sync on reconnect`}
+                ? 'All typed answers received by your examiner'
+                : `${unsyncedCount} answer(s) saved on this computer — will send when Wi-Fi returns`}
             </div>
           </div>
 
@@ -889,7 +892,7 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
               className="inline-flex items-center gap-2 px-4 py-2 border border-slate-400 hover:bg-slate-100 text-slate-900 text-sm font-medium rounded-sm cursor-pointer"
             >
               <Download className="w-4 h-4" />
-              Download Signed Backup (.json)
+              Download Answer Backup
             </button>
             <a
               href="/seb-quit"
@@ -919,10 +922,14 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
             ID <strong>{attempt.student_id}</strong>.
           </p>
           <div className="p-3 bg-slate-50 border border-slate-200 rounded-sm text-xs font-mono text-slate-700 mb-6">
-            Submitted At: {attempt.submitted_at_utc || 'Recorded'} &bull;{' '}
+            Submitted:{' '}
+            {attempt.submitted_at_utc
+              ? new Date(attempt.submitted_at_utc).toLocaleString()
+              : 'Recorded'}{' '}
+            &bull;{' '}
             {unsyncedCount === 0
-              ? '100% Synced to Examiner Dashboard'
-              : `Syncing ${unsyncedCount} remaining item(s)...`}
+              ? 'All answers received by your examiner'
+              : `Sending ${unsyncedCount} remaining answer(s)...`}
           </div>
           <a
             href="/seb-quit"
@@ -989,10 +996,10 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
             {isOnline ? <Wifi className="w-3.5 h-3.5" /> : <WifiOff className="w-3.5 h-3.5" />}
             <span>
               {!isOnline
-                ? `Offline — Encrypted Locally (${unsyncedCount} queued)`
+                ? `Offline — Saved on Computer (${unsyncedCount} waiting)`
                 : unsyncedCount > 0 || syncing
-                ? 'Syncing...'
-                : 'Saved & Synced'}
+                ? 'Saving...'
+                : 'All Answers Saved'}
             </span>
           </div>
 
@@ -1069,8 +1076,8 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
       {!isOnline && (
         <div className="bg-amber-100 border-b border-amber-300 px-5 py-2 text-xs text-amber-950 flex items-center justify-between">
           <span>
-            <strong>Network disconnected:</strong> Every word you type is encrypted and saved on this
-            computer and will sync automatically when Wi-Fi returns. You may keep typing or click{' '}
+            <strong>Network disconnected:</strong> Every word you type is safely saved on this
+            computer and will send automatically when Wi-Fi returns. You may keep typing or click{' '}
             <strong>Switch to Paper</strong> at any time.
           </span>
         </div>
@@ -1157,7 +1164,7 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
             <div className="text-xs text-slate-500 border-t border-slate-200 pt-3 space-y-1">
               <div>Green = Response saved</div>
               <div>Copy &amp; paste disabled</div>
-              <div>Encrypted local auto-save active</div>
+              <div>Auto-save active</div>
             </div>
           </aside>
 
@@ -1215,7 +1222,7 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
                       autoComplete="off"
                       spellCheck={false}
                       onChange={(e) => void handleAnswerChange(currentQuestion.id, e.target.value)}
-                      placeholder="Type your response here. Copy and paste are disabled; your work is encrypted and auto-saved as you type..."
+                      placeholder="Type your response here. Copy and paste are disabled; your work saves automatically as you type..."
                       className="w-full p-4 border border-slate-300 rounded-sm text-base leading-relaxed bg-white/95 focus:outline-none focus:border-slate-900 select-text"
                     />
                     <div className="flex justify-between items-center mt-2 text-xs text-slate-500">
@@ -1225,7 +1232,7 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
                           ? (answers[currentQuestion.id] || '').trim().split(/\s+/).length
                           : 0}
                       </span>
-                      <span>AES-GCM encrypted locally &amp; synced live to examiner</span>
+                      <span>Saved on this computer &amp; sent live to your examiner</span>
                     </div>
                   </div>
                 )}
