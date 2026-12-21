@@ -40,9 +40,7 @@ function getStoredTokenKey(quizCode: string, studentId: string): string {
   return `exam_token:${quizCode.trim().toUpperCase()}:${studentId.trim().toUpperCase()}`;
 }
 
-export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
-  onSwitchToExaminer,
-}) => {
+export const StudentPortal: React.FC = () => {
   // Login form state (supports ?quiz=CODE prefill from generated .seb files)
   const [studentIdInput, setStudentIdInput] = useState('');
   const [studentNameInput, setStudentNameInput] = useState('');
@@ -544,13 +542,6 @@ export const StudentPortal: React.FC<{ onSwitchToExaminer: () => void }> = ({
             <span>Exam Portal</span>
           </div>
           <div className="flex items-center gap-4">
-            <button
-              type="button"
-              onClick={onSwitchToExaminer}
-              className="text-sm text-slate-600 hover:text-slate-900 underline cursor-pointer"
-            >
-              Examiner Dashboard &rarr;
-            </button>
             <a
               href="/seb-quit"
               className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-medium rounded-sm"

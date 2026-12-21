@@ -2052,6 +2052,22 @@ setInterval(() => {
 const frontendDist = path.resolve(__dirname, '..', '..', 'frontend', 'dist');
 if (fs.existsSync(frontendDist)) {
   app.use(express.static(frontendDist));
+  app.get('/examiner*', (req, res) => {
+    const ua = req.header('user-agent') || '';
+    const hasSebHeader = Boolean(req.header('x-safeexambrowser-configkeyhash'));
+    if (hasSebHeader || ua.includes('SEB')) {
+      res.status(403).type('html').send(`<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="UTF-8"><title>Restricted</title></head>
+<body style="font-family: system-ui, sans-serif; text-align: center; padding-top: 15vh;">
+  <h1>Access Restricted</h1>
+  <p>The Examiner Dashboard cannot be opened inside Safe Exam Browser.</p>
+</body>
+</html>`);
+      return;
+    }
+    res.sendFile(path.join(frontendDist, 'index.html'));
+  });
   app.get('*', (req, res, next) => {
     if (req.path.startsWith('/api') || req.path.startsWith('/uploads') || req.path.startsWith('/socket.io')) {
       next();

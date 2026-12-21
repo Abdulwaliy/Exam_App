@@ -2,25 +2,24 @@ import React, { useState } from 'react';
 import { ExaminerPortal } from './components/ExaminerPortal';
 import { StudentPortal } from './components/StudentPortal';
 
+function isExaminerRoute(): boolean {
+  return window.location.pathname.startsWith('/examiner') || window.location.hash === '#examiner';
+}
+
 export const App: React.FC = () => {
   const [role, setRole] = useState<'student' | 'examiner'>(() =>
-    window.location.hash === '#examiner' ? 'examiner' : 'student'
+    isExaminerRoute() ? 'examiner' : 'student'
   );
 
-  const switchToExaminer = () => {
-    window.location.hash = 'examiner';
-    setRole('examiner');
-  };
-
   const switchToStudent = () => {
-    window.location.hash = '';
+    window.history.pushState({}, '', '/');
     setRole('student');
   };
 
   return role === 'examiner' ? (
     <ExaminerPortal onSwitchToStudent={switchToStudent} />
   ) : (
-    <StudentPortal onSwitchToExaminer={switchToExaminer} />
+    <StudentPortal />
   );
 };
 
